@@ -17,6 +17,7 @@ const activeTab = ref('phone')
 const activeGuide = ref<string[]>([])
 const authScript = ref('')
 const scriptLoading = ref(false)
+const rebindAccountName = ref('')
 
 const phoneForm = ref({
   name: '',
@@ -28,6 +29,10 @@ const credentialForm = ref({
   raw: '',
 })
 
+const isRebindMode = computed(() => Boolean(rebindAccountName.value))
+const dialogTitle = computed(() =>
+  isRebindMode.value ? `重新登录 / 绑定手机号（${rebindAccountName.value}）` : '添加账号',
+)
 const canPhoneLogin = computed(() => Boolean(phoneForm.value.phone.trim()))
 const canImport = computed(() => Boolean(credentialForm.value.raw.trim()))
 
@@ -44,10 +49,26 @@ watch([visible, activeTab], async ([isVisible, tab]) => {
 })
 
 function reset() {
+  rebindAccountName.value = ''
   phoneForm.value = { name: '', phone: '', password: '' }
   credentialForm.value = { name: '', raw: '' }
   activeTab.value = 'phone'
   activeGuide.value = []
+}
+
+function openForCreate() {
+  reset()
+  visible.value = true
+}
+
+function openForRebind(account: { name: string; login_phone?: string }) {
+  reset()
+  rebindAccountName.value = account.name
+  phoneForm.value.name = account.name
+  phoneForm.value.phone = account.login_phone || ''
+  credentialForm.value.name = account.name
+  activeTab.value = 'phone'
+  visible.value = true
 }
 
 function close() {
@@ -59,7 +80,7 @@ function closeAndReset() {
   reset()
 }
 
-defineExpose({ closeAndReset })
+defineExpose({ closeAndReset, openForRebind })
 
 function submitPhoneLogin() {
   if (!canPhoneLogin.value) return
@@ -90,11 +111,11 @@ async function copyScript() {
 </script>
 
 <template>
-  <el-button type="primary" :icon="Plus" @click="visible = true">添加账号</el-button>
+  <el-button type="primary" :icon="Plus" @click="openForCreate">添加账号</el-button>
 
   <el-dialog
     v-model="visible"
-    title="添加账号"
+    :title="dialogTitle"
     width="min(760px, 96vw)"
     class="account-dialog"
     destroy-on-close
@@ -116,7 +137,12 @@ async function copyScript() {
 
           <el-form label-position="top" @submit.prevent="submitPhoneLogin">
             <el-form-item label="账号名称">
-              <el-input v-model="phoneForm.name" placeholder="可选，例如：主账号 / 备用账号 1" clearable />
+              <el-input
+                v-model="phoneForm.name"
+                :disabled="isRebindMode"
+                placeholder="可选，例如：主账号 / 备用账号 1"
+                clearable
+              />
             </el-form-item>
             <el-form-item label="手机号" required>
               <el-input v-model="phoneForm.phone" inputmode="tel" placeholder="请输入手机号" clearable />
@@ -174,7 +200,12 @@ async function copyScript() {
 
           <el-form label-position="top" @submit.prevent="submitCredentialImport">
             <el-form-item label="账号名称">
-              <el-input v-model="credentialForm.name" placeholder="可选，不填则从 Token 里自动识别" clearable />
+              <el-input
+                v-model="credentialForm.name"
+                :disabled="isRebindMode"
+                placeholder="可选，不填则从 Token 里自动识别"
+                clearable
+              />
             </el-form-item>
             <el-form-item label="凭据内容" required>
               <el-input

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -7,13 +8,14 @@ use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::artifacts::ArtifactService;
+use crate::auth::manager::{AccountCredentialManager, EnsureMode, EnsureOutcome};
 use crate::auth::COOKIE_TOKEN_CONSOLE_SCRIPT;
 use crate::converter::fonts::{font_status, repair_fonts as run_repair_fonts};
 use crate::converter::office::detect_office_engine;
 use crate::crawler::client::StzyHttpClient;
 use crate::crawler::tags::{current_catalogs, refresh_catalogs as run_refresh_catalogs};
 use crate::error::{AppError, AppResult};
-use crate::models::{expand_tilde, now_iso_seconds, AccountCredential, AppSettings};
+use crate::models::{expand_tilde, AccountCredential, AppSettings};
 use crate::proxy::{bind_shenlong_local_ip, build_proxy_status};
 use crate::store::SqliteStore;
 use crate::task_engine::TaskManager;
@@ -24,6 +26,7 @@ pub struct AppState {
     pub store: SqliteStore,
     pub artifact_service: ArtifactService,
     pub task_manager: TaskManager,
+    pub credential_manager: Arc<AccountCredentialManager>,
 }
 
 impl AppState {
@@ -94,13 +97,7 @@ pub fn update_settings(state: State<'_, AppState>, payload: Value) -> AppResult<
 
 #[tauri::command]
 pub fn list_accounts(state: State<'_, AppState>) -> AppResult<Value> {
-    let items: Vec<Value> = state
-        .store
-        .list_accounts()?
-        .into_iter()
-        .map(|a| a.to_public_json())
-        .collect();
-    Ok(json!({ "items": items }))
+    state.credential_manager.public_accounts_payload()
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,6 +142,7 @@ pub fn save_account(state: State<'_, AppState>, payload: SaveAccountPayload) -> 
         import_method: "manual".to_string(),
         ..Default::default()
     })?;
+    state.credential_manager.emit_accounts_updated();
     Ok(saved.to_public_json())
 }
 
@@ -161,11 +159,19 @@ pub async fn import_account(
     payload: ImportAccountPayload,
 ) -> AppResult<Value> {
     let eff = state.effective_settings()?;
-    let client = StzyHttpClient::new(eff, state.store.clone(), None, None, None);
+    let client = StzyHttpClient::with_credential_manager(
+        eff,
+        state.store.clone(),
+        state.credential_manager.clone(),
+        None,
+        None,
+        None,
+    );
     let credential = client
         .credential_from_import(&payload.raw, &payload.name)
         .await?;
     let saved = state.store.upsert_account(credential)?;
+    state.credential_manager.emit_accounts_updated();
     Ok(saved.to_public_json())
 }
 
@@ -183,11 +189,19 @@ pub async fn phone_login(
     payload: PhoneLoginPayload,
 ) -> AppResult<Value> {
     let eff = state.effective_settings()?;
-    let client = StzyHttpClient::new(eff, state.store.clone(), None, None, None);
+    let client = StzyHttpClient::with_credential_manager(
+        eff,
+        state.store.clone(),
+        state.credential_manager.clone(),
+        None,
+        None,
+        None,
+    );
     let credential = client
         .login_with_phone_password(&payload.phone, payload.password.as_deref(), &payload.name)
         .await?;
     let saved = state.store.upsert_account(credential)?;
+    state.credential_manager.emit_accounts_updated();
     Ok(saved.to_public_json())
 }
 
@@ -203,38 +217,57 @@ pub fn set_account_enabled(
     enabled: bool,
 ) -> AppResult<Value> {
     let updated = state.store.set_account_enabled(&name, enabled)?;
+    state.credential_manager.emit_accounts_updated();
     Ok(updated.to_public_json())
 }
 
 #[tauri::command]
 pub async fn verify_account(state: State<'_, AppState>, name: String) -> AppResult<Value> {
-    let account = state
+    let _account = state
         .store
         .get_account(&name)?
         .ok_or_else(|| AppError::NotFound("Account not found".to_string()))?;
-    let eff = state.effective_settings()?;
-    let client = StzyHttpClient::new(eff, state.store.clone(), None, None, None);
 
-    if let Some(mut valid) = client.ensure_account_valid(account.clone()).await {
-        valid.fail_count = 0;
-        valid.last_error.clear();
-        valid.cooldown_until.clear();
-        valid.last_checked_at = now_iso_seconds();
-        let saved = state.store.upsert_account(valid)?;
-        return Ok(saved.to_public_json());
+    match state
+        .credential_manager
+        .ensure_ready(&name, EnsureMode::ForceProbe, true)
+        .await
+    {
+        EnsureOutcome::Ready(saved) => {
+            state.credential_manager.emit_accounts_updated();
+            Ok(saved.to_public_json())
+        }
+        EnsureOutcome::TransientError(msg) => {
+            state.credential_manager.emit_accounts_updated();
+            Err(AppError::Runtime(format!(
+                "账号 {name} 校验暂时失败（网络或接口波动）：{msg}"
+            )))
+        }
+        EnsureOutcome::ReauthRequired(msg) => {
+            state.credential_manager.emit_accounts_updated();
+            Err(AppError::Validation(format!(
+                "账号 {name} 校验未通过：{msg}"
+            )))
+        }
     }
+}
 
-    state
-        .store
-        .mark_account_failure(&name, "凭证已失效且无法自动刷新")?;
-    Err(AppError::Validation(format!(
-        "账号 {name} 校验未通过，请重新登录或导入最新凭证"
-    )))
+#[tauri::command]
+pub async fn verify_all_accounts(state: State<'_, AppState>) -> AppResult<Value> {
+    state.credential_manager.verify_all_accounts().await
+}
+
+#[tauri::command]
+pub fn resume_auth_expired_tasks(state: State<'_, AppState>) -> AppResult<Value> {
+    let count = state.task_manager.resume_auth_expired_tasks();
+    state.credential_manager.emit_accounts_updated();
+    Ok(json!({ "resumed": count }))
 }
 
 #[tauri::command]
 pub fn delete_account(state: State<'_, AppState>, name: String) -> AppResult<Value> {
     state.store.delete_account(&name)?;
+    state.credential_manager.emit_accounts_updated();
     Ok(json!({ "ok": true }))
 }
 

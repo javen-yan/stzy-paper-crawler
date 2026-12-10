@@ -124,6 +124,14 @@ impl SqliteStore {
                 name TEXT PRIMARY KEY,
                 cookie TEXT NOT NULL DEFAULT '',
                 access_token TEXT NOT NULL DEFAULT '',
+                refresh_token TEXT NOT NULL DEFAULT '',
+                token_expires_at INTEGER,
+                auth_state TEXT NOT NULL DEFAULT 'unknown',
+                auth_generation INTEGER NOT NULL DEFAULT 0,
+                last_refreshed_at TEXT NOT NULL DEFAULT '',
+                consecutive_auth_failures INTEGER NOT NULL DEFAULT 0,
+                relogin_cooldown_until TEXT NOT NULL DEFAULT '',
+                user_uid TEXT NOT NULL DEFAULT '',
                 user_agent TEXT NOT NULL DEFAULT '',
                 request_headers_json TEXT NOT NULL DEFAULT '',
                 import_method TEXT NOT NULL DEFAULT '',
@@ -229,6 +237,31 @@ impl SqliteStore {
             );
             "#,
         )?;
+        Self::migrate_accounts_table(&conn)?;
+        Ok(())
+    }
+
+    fn migrate_accounts_table(conn: &Connection) -> AppResult<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(accounts)")?;
+        let existing: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        let additions: &[(&str, &str)] = &[
+            ("refresh_token", "TEXT NOT NULL DEFAULT ''"),
+            ("token_expires_at", "INTEGER"),
+            ("auth_state", "TEXT NOT NULL DEFAULT 'unknown'"),
+            ("auth_generation", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_refreshed_at", "TEXT NOT NULL DEFAULT ''"),
+            ("consecutive_auth_failures", "INTEGER NOT NULL DEFAULT 0"),
+            ("relogin_cooldown_until", "TEXT NOT NULL DEFAULT ''"),
+            ("user_uid", "TEXT NOT NULL DEFAULT ''"),
+        ];
+        for &(col, def) in additions {
+            if !existing.contains(col) {
+                conn.execute(&format!("ALTER TABLE accounts ADD COLUMN {col} {def}"), [])?;
+            }
+        }
         Ok(())
     }
 
@@ -400,94 +433,120 @@ impl SqliteStore {
             .clone()
     }
 
+    const ACCOUNT_SELECT_COLS: &str = r#"
+        name, cookie, access_token, refresh_token, token_expires_at,
+        auth_state, auth_generation, last_refreshed_at, consecutive_auth_failures,
+        relogin_cooldown_until, user_uid,
+        user_agent, request_headers_json, import_method,
+        login_phone, login_password, enabled, user_type, rank, last_price,
+        surplus_num, fail_count, last_error, cooldown_until, last_checked_at
+    "#;
+
+    fn map_account_row(&self, row: &rusqlite::Row<'_>) -> rusqlite::Result<AccountCredential> {
+        let name: String = row.get(0)?;
+        let cookie_enc: String = row.get(1)?;
+        let token_enc: String = row.get(2)?;
+        let refresh_enc: String = row.get(3)?;
+        let token_expires_at: Option<i64> = row.get(4)?;
+        let mut auth_state: String = row.get(5)?;
+        let auth_generation: i64 = row.get(6)?;
+        let last_refreshed_at: String = row.get(7)?;
+        let consecutive_auth_failures: i64 = row.get(8)?;
+        let relogin_cooldown_until: String = row.get(9)?;
+        let user_uid: String = row.get(10)?;
+        let user_agent: String = row.get(11)?;
+        let headers_enc: String = row.get(12)?;
+        let import_method: String = row.get(13)?;
+        let login_phone: String = row.get(14)?;
+        let pwd_enc: String = row.get(15)?;
+        let enabled_int: i64 = row.get(16)?;
+        let user_type: Option<i64> = row.get(17)?;
+        let rank: Option<i64> = row.get(18)?;
+        let last_price: Option<f64> = row.get(19)?;
+        let surplus_num: Option<i64> = row.get(20)?;
+        let fail_count: i64 = row.get(21)?;
+        let mut last_error: String = row.get(22)?;
+        let cooldown_until: String = row.get(23)?;
+        let last_checked_at: String = row.get(24)?;
+
+        let mut decrypt_failed = false;
+        let mut dec = |field: &str, val: &str| -> String {
+            match self.vault.decrypt(val) {
+                Ok(plain) => plain,
+                Err(err) => {
+                    tracing::error!("账号 {name} 的 {field} 解密失败：{err}");
+                    decrypt_failed = true;
+                    String::new()
+                }
+            }
+        };
+
+        let cookie = dec("cookie", &cookie_enc);
+        let access_token = dec("access_token", &token_enc);
+        let refresh_token = dec("refresh_token", &refresh_enc);
+        let request_headers_json = dec("request_headers_json", &headers_enc);
+        let login_password = dec("login_password", &pwd_enc);
+
+        if decrypt_failed {
+            auth_state = "vault_error".to_string();
+            last_error = "本地凭据密钥不匹配或密文已损坏，请重新登录或导入凭据".to_string();
+        } else if auth_state.trim().is_empty() {
+            auth_state = "unknown".to_string();
+        }
+
+        Ok(AccountCredential {
+            name,
+            cookie,
+            access_token,
+            refresh_token,
+            token_expires_at,
+            auth_state,
+            auth_generation,
+            last_refreshed_at,
+            consecutive_auth_failures,
+            relogin_cooldown_until,
+            user_uid,
+            user_agent,
+            request_headers_json,
+            import_method,
+            login_phone,
+            login_password,
+            enabled: enabled_int != 0,
+            user_type,
+            rank,
+            last_price,
+            surplus_num,
+            fail_count,
+            last_error,
+            cooldown_until,
+            last_checked_at,
+        })
+    }
+
     pub fn list_accounts(&self) -> AppResult<Vec<AccountCredential>> {
         let conn = self.connect()?;
-        let mut stmt = conn.prepare(
-            r#"
-            SELECT
-                name, cookie, access_token, user_agent, request_headers_json, import_method,
-                login_phone, login_password, enabled, user_type, rank, last_price,
-                surplus_num, fail_count, last_error, cooldown_until, last_checked_at
-            FROM accounts
-            ORDER BY created_at, name
-            "#,
-        )?;
-        let rows = stmt.query_map([], |row| {
-            let cookie_enc: String = row.get(1)?;
-            let token_enc: String = row.get(2)?;
-            let headers_enc: String = row.get(4)?;
-            let pwd_enc: String = row.get(7)?;
-            let enabled_int: i64 = row.get(8)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                cookie_enc,
-                token_enc,
-                row.get::<_, String>(3)?,
-                headers_enc,
-                row.get::<_, String>(5)?,
-                row.get::<_, String>(6)?,
-                pwd_enc,
-                enabled_int != 0,
-                row.get::<_, Option<i64>>(9)?,
-                row.get::<_, Option<i64>>(10)?,
-                row.get::<_, Option<f64>>(11)?,
-                row.get::<_, Option<i64>>(12)?,
-                row.get::<_, i64>(13)?,
-                row.get::<_, String>(14)?,
-                row.get::<_, String>(15)?,
-                row.get::<_, String>(16)?,
-            ))
-        })?;
-
+        let sql = format!(
+            "SELECT {} FROM accounts ORDER BY created_at, name",
+            Self::ACCOUNT_SELECT_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], |row| self.map_account_row(row))?;
         let mut list = Vec::new();
         for item in rows {
-            let (
-                name,
-                cookie_enc,
-                token_enc,
-                user_agent,
-                headers_enc,
-                import_method,
-                login_phone,
-                pwd_enc,
-                enabled,
-                user_type,
-                rank,
-                last_price,
-                surplus_num,
-                fail_count,
-                last_error,
-                cooldown_until,
-                last_checked_at,
-            ) = item?;
-            list.push(AccountCredential {
-                name,
-                cookie: self.vault.decrypt(&cookie_enc).unwrap_or_default(),
-                access_token: self.vault.decrypt(&token_enc).unwrap_or_default(),
-                user_agent,
-                request_headers_json: self.vault.decrypt(&headers_enc).unwrap_or_default(),
-                import_method,
-                login_phone,
-                login_password: self.vault.decrypt(&pwd_enc).unwrap_or_default(),
-                enabled,
-                user_type,
-                rank,
-                last_price,
-                surplus_num,
-                fail_count,
-                last_error,
-                cooldown_until,
-                last_checked_at,
-            });
+            list.push(item?);
         }
         Ok(list)
     }
 
     pub fn get_account(&self, name: &str) -> AppResult<Option<AccountCredential>> {
-        Ok(self
-            .list_accounts()?
-            .into_iter()
-            .find(|acc| acc.name == name))
+        let conn = self.connect()?;
+        let sql = format!(
+            "SELECT {} FROM accounts WHERE name = ?1",
+            Self::ACCOUNT_SELECT_COLS
+        );
+        conn.query_row(&sql, params![name], |row| self.map_account_row(row))
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn upsert_account(&self, incoming: AccountCredential) -> AppResult<AccountCredential> {
@@ -501,7 +560,17 @@ impl SqliteStore {
         let merged = if let Some(current) = self.get_account(&name)? {
             merge_account(&current, &incoming)
         } else {
-            clean_masked_fields(incoming)
+            let mut clean = clean_masked_fields(incoming);
+            if clean.auth_generation == 0 && !clean.effective_token().is_empty() {
+                clean.auth_generation = 1;
+            }
+            if clean.auth_state == "unknown" && !clean.effective_token().is_empty() {
+                clean.auth_state = "valid".to_string();
+            }
+            if clean.token_expires_at.is_none() {
+                clean.token_expires_at = clean.effective_token_expires_at();
+            }
+            clean
         };
 
         self.write_account_row(&merged)?;
@@ -514,15 +583,34 @@ impl SqliteStore {
         conn.execute(
             r#"
             INSERT INTO accounts (
-                name, cookie, access_token, user_agent, request_headers_json, import_method,
+                name, cookie, access_token, refresh_token, token_expires_at,
+                auth_state, auth_generation, last_refreshed_at, consecutive_auth_failures,
+                relogin_cooldown_until, user_uid,
+                user_agent, request_headers_json, import_method,
                 login_phone, login_password, enabled, user_type, rank, last_price,
                 surplus_num, fail_count, last_error, cooldown_until, last_checked_at,
                 created_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)
+            VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11,
+                ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23, ?24, ?25,
+                ?26, ?26
+            )
             ON CONFLICT(name) DO UPDATE SET
                 cookie = excluded.cookie,
                 access_token = excluded.access_token,
+                refresh_token = excluded.refresh_token,
+                token_expires_at = excluded.token_expires_at,
+                auth_state = excluded.auth_state,
+                auth_generation = excluded.auth_generation,
+                last_refreshed_at = excluded.last_refreshed_at,
+                consecutive_auth_failures = excluded.consecutive_auth_failures,
+                relogin_cooldown_until = excluded.relogin_cooldown_until,
+                user_uid = excluded.user_uid,
                 user_agent = excluded.user_agent,
                 request_headers_json = excluded.request_headers_json,
                 import_method = excluded.import_method,
@@ -543,6 +631,14 @@ impl SqliteStore {
                 account.name,
                 self.vault.encrypt(&account.cookie)?,
                 self.vault.encrypt(&account.access_token)?,
+                self.vault.encrypt(&account.refresh_token)?,
+                account.token_expires_at,
+                account.auth_state,
+                account.auth_generation,
+                account.last_refreshed_at,
+                account.consecutive_auth_failures,
+                account.relogin_cooldown_until,
+                account.user_uid,
                 account.user_agent,
                 self.vault.encrypt(&account.request_headers_json)?,
                 account.import_method,
@@ -642,15 +738,115 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn mark_account_success(&self, name: &str) -> AppResult<()> {
+    /// Atomically persists newly obtained credentials and advances `auth_generation`.
+    pub fn save_refreshed_credential(
+        &self,
+        name: &str,
+        updated: &AccountCredential,
+    ) -> AppResult<AccountCredential> {
+        let conn = self.connect()?;
+        let now = now_iso_seconds();
+        let current_gen: i64 = conn
+            .query_row(
+                "SELECT auth_generation FROM accounts WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let next_gen = current_gen.saturating_add(1).max(1);
+        let changed = conn.execute(
+            r#"
+            UPDATE accounts
+            SET cookie = ?2,
+                access_token = ?3,
+                refresh_token = CASE WHEN ?4 <> '' THEN ?4 ELSE refresh_token END,
+                token_expires_at = ?5,
+                request_headers_json = ?6,
+                user_agent = CASE WHEN ?7 <> '' THEN ?7 ELSE user_agent END,
+                user_uid = CASE WHEN ?8 <> '' THEN ?8 ELSE user_uid END,
+                user_type = COALESCE(?9, user_type),
+                auth_state = 'valid',
+                auth_generation = ?10,
+                fail_count = 0,
+                consecutive_auth_failures = 0,
+                last_error = '',
+                cooldown_until = '',
+                relogin_cooldown_until = '',
+                last_checked_at = ?11,
+                last_refreshed_at = ?11,
+                updated_at = ?11
+            WHERE name = ?1
+            "#,
+            params![
+                name,
+                self.vault.encrypt(&updated.cookie)?,
+                self.vault.encrypt(&updated.access_token)?,
+                self.vault.encrypt(&updated.refresh_token)?,
+                updated.token_expires_at,
+                self.vault.encrypt(&updated.request_headers_json)?,
+                updated.user_agent,
+                updated.user_uid,
+                updated.user_type,
+                next_gen,
+                now,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(AppError::NotFound("Account not found".to_string()));
+        }
+        self.get_account(name)?
+            .ok_or_else(|| AppError::NotFound("Account not found".to_string()))
+    }
+
+    /// Marks an account verified by live probe, clearing any previous failure/cooldown state.
+    pub fn mark_account_verified(
+        &self,
+        name: &str,
+        user_uid: Option<&str>,
+        user_type: Option<i64>,
+    ) -> AppResult<AccountCredential> {
+        let conn = self.connect()?;
+        let now = now_iso_seconds();
+        let uid = user_uid.unwrap_or("").trim();
+        let changed = conn.execute(
+            r#"
+            UPDATE accounts
+            SET auth_state = 'valid',
+                fail_count = 0,
+                consecutive_auth_failures = 0,
+                last_error = '',
+                cooldown_until = '',
+                last_checked_at = ?2,
+                user_uid = CASE WHEN ?3 <> '' THEN ?3 ELSE user_uid END,
+                user_type = COALESCE(?4, user_type),
+                updated_at = ?2
+            WHERE name = ?1
+            "#,
+            params![name, now, uid, user_type],
+        )?;
+        if changed == 0 {
+            return Err(AppError::NotFound("Account not found".to_string()));
+        }
+        self.get_account(name)?
+            .ok_or_else(|| AppError::NotFound("Account not found".to_string()))
+    }
+
+    /// Records a successful business API call, suppressing redundant keep-alive probes.
+    pub fn mark_account_activity(&self, name: &str) -> AppResult<()> {
         let conn = self.connect()?;
         let now = now_iso_seconds();
         conn.execute(
             r#"
             UPDATE accounts
             SET fail_count = 0,
+                consecutive_auth_failures = 0,
                 last_error = '',
                 cooldown_until = '',
+                last_checked_at = ?2,
+                auth_state = CASE
+                    WHEN auth_state IN ('cooldown', 'unknown', 'expiring') THEN 'valid'
+                    ELSE auth_state
+                END,
                 updated_at = ?2
             WHERE name = ?1
             "#,
@@ -659,34 +855,175 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub fn mark_account_failure(&self, name: &str, error: &str) -> AppResult<()> {
+    pub fn mark_account_auth_failure(
+        &self,
+        name: &str,
+        error: &str,
+        deterministic: bool,
+        set_relogin_cooldown: bool,
+    ) -> AppResult<AccountCredential> {
         let conn = self.connect()?;
         let now = now_iso_seconds();
         let trimmed_err: String = error.chars().take(300).collect();
-        let current_fails: i64 = conn
+        let (current_fails, current_auth_fails): (i64, i64) = conn
             .query_row(
-                "SELECT fail_count FROM accounts WHERE name = ?1",
+                "SELECT fail_count, consecutive_auth_failures FROM accounts WHERE name = ?1",
                 params![name],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .unwrap_or(0);
+            .unwrap_or((0, 0));
         let next_fails = current_fails.saturating_add(1);
-        let cooldown_secs = (20 * next_fails).min(300);
-        let cooldown_until = (Local::now() + Duration::seconds(cooldown_secs))
-            .format("%Y-%m-%dT%H:%M:%S")
-            .to_string();
-        conn.execute(
+        let next_auth_fails = current_auth_fails.saturating_add(1);
+        let trip_circuit = deterministic || next_auth_fails >= 3;
+        let (auth_state, cooldown_until) = if trip_circuit {
+            ("reauth_required", String::new())
+        } else {
+            let secs = match next_auth_fails {
+                1 => 30,
+                _ => 120,
+            };
+            let until = (Local::now() + Duration::seconds(secs))
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string();
+            ("cooldown", until)
+        };
+        let relogin_cooldown = if set_relogin_cooldown {
+            (Local::now() + Duration::seconds(60))
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string()
+        } else {
+            String::new()
+        };
+        let changed = conn.execute(
             r#"
             UPDATE accounts
             SET fail_count = ?2,
-                last_error = ?3,
-                cooldown_until = ?4,
-                updated_at = ?5
+                consecutive_auth_failures = ?3,
+                last_error = ?4,
+                auth_state = ?5,
+                cooldown_until = ?6,
+                relogin_cooldown_until = CASE WHEN ?7 <> '' THEN ?7 ELSE relogin_cooldown_until END,
+                last_checked_at = '',
+                updated_at = ?8
             WHERE name = ?1
             "#,
-            params![name, next_fails, trimmed_err, cooldown_until, now],
+            params![
+                name,
+                next_fails,
+                next_auth_fails,
+                trimmed_err,
+                auth_state,
+                cooldown_until,
+                relogin_cooldown,
+                now
+            ],
         )?;
+        if changed == 0 {
+            return Err(AppError::NotFound("Account not found".to_string()));
+        }
+        self.get_account(name)?
+            .ok_or_else(|| AppError::NotFound("Account not found".to_string()))
+    }
+
+    pub fn mark_account_reauth_required(
+        &self,
+        name: &str,
+        reason: &str,
+    ) -> AppResult<AccountCredential> {
+        let conn = self.connect()?;
+        let now = now_iso_seconds();
+        let trimmed: String = reason.chars().take(300).collect();
+        let changed = conn.execute(
+            r#"
+            UPDATE accounts
+            SET auth_state = 'reauth_required',
+                last_error = ?2,
+                cooldown_until = '',
+                last_checked_at = '',
+                updated_at = ?3
+            WHERE name = ?1
+            "#,
+            params![name, trimmed, now],
+        )?;
+        if changed == 0 {
+            return Err(AppError::NotFound("Account not found".to_string()));
+        }
+        self.get_account(name)?
+            .ok_or_else(|| AppError::NotFound("Account not found".to_string()))
+    }
+
+    pub fn merge_account_cookies(
+        &self,
+        name: &str,
+        pairs: &[(String, String)],
+    ) -> AppResult<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let Some(mut account) = self.get_account(name)? else {
+            return Ok(());
+        };
+        let old_cookie = account.cookie.clone();
+        let old_token = account.effective_token();
+        let merged_cookie = crate::auth::merge_cookie_pairs(&account.cookie, pairs);
+        let new_cookie_token = crate::auth::token_from_cookie_header(&merged_cookie);
+        let token_changed = !new_cookie_token.is_empty() && new_cookie_token != old_token;
+        if merged_cookie == old_cookie && !token_changed {
+            return Ok(());
+        }
+        account.cookie = merged_cookie;
+        if token_changed {
+            account.access_token = new_cookie_token.clone();
+            account.token_expires_at = crate::auth::token_expires_at(&new_cookie_token).map(|f| f as i64);
+        }
+        let mut headers = account.request_headers();
+        headers.insert("cookie".to_string(), account.cookie.clone());
+        let active_token = account.effective_token();
+        if !active_token.is_empty() {
+            headers.insert("token".to_string(), active_token);
+        }
+        account.request_headers_json = serde_json::to_string(&headers).unwrap_or_default();
+        if token_changed {
+            let _ = self.save_refreshed_credential(name, &account)?;
+        } else {
+            let conn = self.connect()?;
+            let now = now_iso_seconds();
+            conn.execute(
+                r#"
+                UPDATE accounts
+                SET cookie = ?2,
+                    request_headers_json = ?3,
+                    updated_at = ?4
+                WHERE name = ?1
+                "#,
+                params![
+                    name,
+                    self.vault.encrypt(&account.cookie)?,
+                    self.vault.encrypt(&account.request_headers_json)?,
+                    now
+                ],
+            )?;
+        }
         Ok(())
+    }
+
+    pub fn mark_account_success(&self, name: &str) -> AppResult<()> {
+        self.mark_account_activity(name)
+    }
+
+    pub fn mark_account_failure(&self, name: &str, error: &str) -> AppResult<()> {
+        let _ = self.mark_account_auth_failure(name, error, false, false)?;
+        Ok(())
+    }
+
+    pub fn count_auth_expired_tasks(&self) -> AppResult<usize> {
+        let conn = self.connect()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM domain_tasks WHERE archived = 0 AND status = 'auth_expired'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
     }
 
     // -------------------------------------------------------------------------
@@ -1409,6 +1746,9 @@ fn clean_masked_fields(mut account: AccountCredential) -> AccountCredential {
     if account.access_token == "***" {
         account.access_token.clear();
     }
+    if account.refresh_token == "***" {
+        account.refresh_token.clear();
+    }
     if account.request_headers_json == "***" {
         account.request_headers_json.clear();
     }
@@ -1429,6 +1769,7 @@ fn keep_or_update_secret(current: &str, incoming: &str) -> String {
 fn merge_account(current: &AccountCredential, incoming: &AccountCredential) -> AccountCredential {
     let cookie = keep_or_update_secret(&current.cookie, &incoming.cookie);
     let access_token = keep_or_update_secret(&current.access_token, &incoming.access_token);
+    let refresh_token = keep_or_update_secret(&current.refresh_token, &incoming.refresh_token);
     let request_headers_json =
         keep_or_update_secret(&current.request_headers_json, &incoming.request_headers_json);
     let login_password = keep_or_update_secret(&current.login_password, &incoming.login_password);
@@ -1445,15 +1786,81 @@ fn merge_account(current: &AccountCredential, incoming: &AccountCredential) -> A
 
     let credentials_changed = cookie != current.cookie
         || access_token != current.access_token
+        || refresh_token != current.refresh_token
         || user_agent != current.user_agent
         || request_headers_json != current.request_headers_json
         || login_phone != current.login_phone
         || login_password != current.login_password;
 
+    let token_expires_at = if credentials_changed {
+        incoming.token_expires_at.or_else(|| {
+            let t = if !access_token.is_empty() {
+                access_token.as_str()
+            } else {
+                ""
+            };
+            if t.is_empty() {
+                None
+            } else {
+                crate::auth::token_expires_at(t).map(|f| f as i64)
+            }
+        })
+    } else {
+        incoming.token_expires_at.or(current.token_expires_at)
+    };
+
+    let auth_generation = if credentials_changed {
+        current.auth_generation.saturating_add(1).max(1)
+    } else if incoming.auth_generation > 0 {
+        incoming.auth_generation
+    } else {
+        current.auth_generation
+    };
+
+    let auth_state = if credentials_changed {
+        if incoming.auth_state != "unknown" && !incoming.auth_state.is_empty() {
+            incoming.auth_state.clone()
+        } else {
+            "valid".to_string()
+        }
+    } else if incoming.auth_state != "unknown" && !incoming.auth_state.is_empty() {
+        incoming.auth_state.clone()
+    } else {
+        current.auth_state.clone()
+    };
+
     AccountCredential {
         name: incoming.name.clone(),
         cookie,
         access_token,
+        refresh_token,
+        token_expires_at,
+        auth_state,
+        auth_generation,
+        last_refreshed_at: if !incoming.last_refreshed_at.is_empty() {
+            incoming.last_refreshed_at.clone()
+        } else {
+            current.last_refreshed_at.clone()
+        },
+        consecutive_auth_failures: if credentials_changed {
+            0
+        } else if incoming.consecutive_auth_failures != 0 {
+            incoming.consecutive_auth_failures
+        } else {
+            current.consecutive_auth_failures
+        },
+        relogin_cooldown_until: if credentials_changed {
+            String::new()
+        } else if !incoming.relogin_cooldown_until.is_empty() {
+            incoming.relogin_cooldown_until.clone()
+        } else {
+            current.relogin_cooldown_until.clone()
+        },
+        user_uid: if !incoming.user_uid.is_empty() {
+            incoming.user_uid.clone()
+        } else {
+            current.user_uid.clone()
+        },
         user_agent,
         request_headers_json,
         import_method: if incoming.import_method.is_empty() {
@@ -1724,5 +2131,67 @@ mod tests {
             .unwrap();
         assert!(!updated.enabled);
         assert_eq!(updated.access_token, "jwt.token.value");
+    }
+
+    #[test]
+    fn sqlite_migrates_legacy_accounts_schema_preserving_encrypted_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stzy-desktop.db");
+        let vault_path = crate::crypto::CredentialVault::default_key_path(dir.path());
+        let vault = crate::crypto::CredentialVault::load_or_create(&vault_path).unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE accounts (
+                    name TEXT PRIMARY KEY,
+                    cookie TEXT NOT NULL DEFAULT '',
+                    access_token TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    request_headers_json TEXT NOT NULL DEFAULT '',
+                    import_method TEXT NOT NULL DEFAULT '',
+                    login_phone TEXT NOT NULL DEFAULT '',
+                    login_password TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    user_type INTEGER,
+                    rank INTEGER,
+                    last_price REAL,
+                    surplus_num INTEGER,
+                    fail_count INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    cooldown_until TEXT NOT NULL DEFAULT '',
+                    last_checked_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                "#,
+            )
+            .unwrap();
+            conn.execute(
+                r#"
+                INSERT INTO accounts (
+                    name, cookie, access_token, login_phone, login_password, enabled,
+                    created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, 1, '2026-01-01T00:00:00', '2026-01-01T00:00:00')
+                "#,
+                rusqlite::params![
+                    "legacy-vip",
+                    vault.encrypt("ACCESS_TOKEN=legacy.tok.sig").unwrap(),
+                    vault.encrypt("legacy.tok.sig").unwrap(),
+                    "13900139000",
+                    vault.encrypt("139000").unwrap(),
+                ],
+            )
+            .unwrap();
+        }
+
+        let store = SqliteStore::open(dir.path()).unwrap();
+        let loaded = store.get_account("legacy-vip").unwrap().unwrap();
+        assert_eq!(loaded.access_token, "legacy.tok.sig");
+        assert_eq!(loaded.login_phone, "13900139000");
+        assert_eq!(loaded.login_password, "139000");
+        assert_eq!(loaded.auth_state, "unknown");
+        assert!(loaded.can_auto_relogin());
     }
 }

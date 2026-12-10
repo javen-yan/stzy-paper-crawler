@@ -7,7 +7,8 @@ use crate::crawler::client::StzyHttpClient;
 use crate::crypto::{stzy_decrypt_text, stzy_encrypt_json};
 use crate::error::AppResult;
 use crate::models::{
-    CrawlCombo, CrawlFilters, ResourceRecord, ResourceStatus, DEFAULT_CDN_BASE_URL,
+    AccountCredential, CrawlCombo, CrawlFilters, ResourceRecord, ResourceStatus,
+    DEFAULT_CDN_BASE_URL,
 };
 
 #[derive(Clone)]
@@ -125,6 +126,25 @@ impl StzyCrawlerApi {
         Ok(resp.get("data").cloned().unwrap_or_else(|| json!({})))
     }
 
+    pub async fn check_download_info_for_account(
+        &self,
+        resource_id: &str,
+        account: &AccountCredential,
+        resource_name: &str,
+    ) -> AppResult<(Value, AccountCredential)> {
+        let (resp, updated) = self
+            .client
+            .send_for_account(
+                account,
+                reqwest::Method::GET,
+                &format!("/zw-resource/api/v1/tkResource/checkDownloadNum/{resource_id}"),
+                None,
+                resource_name,
+            )
+            .await?;
+        Ok((resp.get("data").cloned().unwrap_or_else(|| json!({})), updated))
+    }
+
     pub async fn download_resource_url(
         &self,
         resource_id: &str,
@@ -141,6 +161,31 @@ impl StzyCrawlerApi {
                 resource_name,
             )
             .await?;
+        Self::parse_download_url_response(&resp)
+    }
+
+    pub async fn download_resource_url_for_account(
+        &self,
+        resource_id: &str,
+        account: &AccountCredential,
+        resource_name: &str,
+    ) -> AppResult<(String, AccountCredential)> {
+        let encrypted_dto = stzy_encrypt_json(&json!({ "id": resource_id }))?;
+        let (resp, updated) = self
+            .client
+            .send_for_account(
+                account,
+                reqwest::Method::POST,
+                "/zw-resource/api/v1/tkResource/download",
+                Some(&json!({ "resourceDownloadDto": encrypted_dto })),
+                resource_name,
+            )
+            .await?;
+        let url = Self::parse_download_url_response(&resp)?;
+        Ok((url, updated))
+    }
+
+    fn parse_download_url_response(resp: &Value) -> AppResult<String> {
         let encrypted_url = resp
             .get("data")
             .and_then(|d| d.get("resUrl"))
@@ -158,7 +203,12 @@ impl StzyCrawlerApi {
         Ok(base
             .join(&resource_path)
             .map(|u| u.to_string())
-            .unwrap_or_else(|_| format!("{DEFAULT_CDN_BASE_URL}{}", resource_path.trim_start_matches('/'))))
+            .unwrap_or_else(|_| {
+                format!(
+                    "{DEFAULT_CDN_BASE_URL}{}",
+                    resource_path.trim_start_matches('/')
+                )
+            }))
     }
 }
 

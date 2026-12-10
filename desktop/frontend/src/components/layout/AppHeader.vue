@@ -13,6 +13,7 @@ import {
   Users,
 } from 'lucide-vue-next'
 import { openLocalPath } from '../../api/local'
+import { useAccounts } from '../../composables/useAccounts'
 import { useRuntime } from '../../composables/useRuntime'
 import { useTasks } from '../../composables/useTasks'
 import { useToast } from '../../composables/useToast'
@@ -21,6 +22,7 @@ import { useUpdater } from '../../composables/useUpdater'
 const route = useRoute()
 const router = useRouter()
 const toast = useToast()
+const { alertCount } = useAccounts()
 const { hasOfficeCore, openOfficeDialog } = useRuntime()
 const { tasks } = useTasks()
 const { currentVersion, hasUpdate, updateInfo, checking, checkForUpdates, openUpdateDialog } = useUpdater()
@@ -28,10 +30,10 @@ const { currentVersion, hasUpdate, updateInfo, checking, checkForUpdates, openUp
 const runningCount = computed(() => tasks.value.filter((task) => task.status === 'running').length)
 
 const primaryNavItems = computed(() => [
-  { path: '/tasks', label: '任务管理', icon: LayoutList, badge: runningCount.value },
-  { path: '/files', label: '本地文件', icon: FolderOpen, badge: 0 },
-  { path: '/accounts', label: '账号管理', icon: Users, badge: 0 },
-  { path: '/settings', label: '系统设置', icon: Settings, badge: 0 },
+  { path: '/tasks', label: '任务管理', icon: LayoutList, badge: runningCount.value, alert: false },
+  { path: '/files', label: '本地文件', icon: FolderOpen, badge: 0, alert: false },
+  { path: '/accounts', label: '账号管理', icon: Users, badge: alertCount.value, alert: alertCount.value > 0 },
+  { path: '/settings', label: '系统设置', icon: Settings, badge: 0, alert: false },
 ])
 
 async function openOutputRoot() {
@@ -87,7 +89,7 @@ async function handleCoreClick() {
         <span class="sidebar-nav-text">
           <strong>{{ item.label }}</strong>
         </span>
-        <span v-if="item.badge > 0" class="sidebar-nav-badge mono">{{ item.badge }}</span>
+        <span v-if="item.badge > 0" class="sidebar-nav-badge mono" :class="{ alert: item.alert }">{{ item.badge }}</span>
       </button>
     </nav>
 
@@ -233,5 +235,11 @@ async function handleCoreClick() {
 .core-warn-icon {
   color: var(--app-warning);
   flex: 0 0 auto;
+}
+
+.sidebar-nav-badge.alert {
+  background: var(--app-danger-soft);
+  color: var(--app-danger);
+  border: 1px solid rgba(251, 113, 133, 0.35);
 }
 </style>

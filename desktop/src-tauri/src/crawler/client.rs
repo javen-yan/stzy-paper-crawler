@@ -10,11 +10,15 @@ use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{
-    account_from_phone_login_response, account_label_from_auth, build_phone_login_payload,
-    format_expiry_error_if_expired, parse_auth_import, token_from_cookie_header,
+use crate::auth::manager::{
+    extract_response_cookies, AccountCredentialManager, EnsureMode, EnsureOutcome,
 };
-use crate::error::{AppError, AppResult};
+use crate::auth::{
+    account_label_from_auth, build_account_headers, cookie_with_access_token, extract_user_type,
+    extract_user_uid, format_expiry_error_if_expired, parse_auth_import, token_expires_at,
+    token_from_cookie_header,
+};
+use crate::error::{is_auth_expired_payload, AppError, AppResult};
 use crate::models::{now_iso_seconds, AccountCredential, AppSettings};
 use crate::proxy::{ProxyLeaseGuard, ProxyPool};
 use crate::store::SqliteStore;
@@ -23,6 +27,7 @@ use crate::store::SqliteStore;
 pub struct StzyHttpClient {
     pub settings: AppSettings,
     pub store: SqliteStore,
+    pub credential_manager: Arc<AccountCredentialManager>,
     pub proxy_pool: Arc<ProxyPool>,
     pub cancel: CancellationToken,
     clients: Arc<Mutex<HashMap<String, reqwest::Client>>>,
@@ -38,10 +43,31 @@ impl StzyHttpClient {
         cancel: Option<CancellationToken>,
         on_proxy: Option<Arc<dyn Fn(String) + Send + Sync>>,
     ) -> Self {
+        let credential_manager =
+            Arc::new(AccountCredentialManager::new(settings.clone(), store.clone()));
+        Self::with_credential_manager(
+            settings,
+            store,
+            credential_manager,
+            proxy_pool,
+            cancel,
+            on_proxy,
+        )
+    }
+
+    pub fn with_credential_manager(
+        settings: AppSettings,
+        store: SqliteStore,
+        credential_manager: Arc<AccountCredentialManager>,
+        proxy_pool: Option<Arc<ProxyPool>>,
+        cancel: Option<CancellationToken>,
+        on_proxy: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ) -> Self {
         let pool = proxy_pool.unwrap_or_else(|| ProxyPool::new(settings.clone(), None));
         Self {
             settings,
             store,
+            credential_manager,
             proxy_pool: pool,
             cancel: cancel.unwrap_or_default(),
             clients: Arc::new(Mutex::new(HashMap::new())),
@@ -126,27 +152,7 @@ impl StzyHttpClient {
     }
 
     pub fn headers_for_account(&self, account: &AccountCredential) -> BTreeMap<String, String> {
-        let mut headers = BTreeMap::new();
-        for (k, v) in account.request_headers() {
-            if k != "host" && k != "content-length" && !v.is_empty() {
-                headers.insert(k, v);
-            }
-        }
-        let token = if !account.access_token.is_empty() {
-            account.access_token.clone()
-        } else {
-            token_from_cookie_header(&account.cookie)
-        };
-        if !token.is_empty() {
-            headers.insert("token".to_string(), token);
-        }
-        if !account.cookie.is_empty() {
-            headers.insert("cookie".to_string(), account.cookie.clone());
-        }
-        if !account.user_agent.is_empty() {
-            headers.insert("user-agent".to_string(), account.user_agent.clone());
-        }
-        headers
+        build_account_headers(account)
     }
 
     pub async fn default_auth_headers(&self) -> AppResult<BTreeMap<String, String>> {
@@ -188,78 +194,22 @@ impl StzyHttpClient {
         &self,
         account: AccountCredential,
     ) -> Option<AccountCredential> {
-        self.ensure_account_valid_inner(account, false).await
-    }
-
-    async fn ensure_account_valid_inner(
-        &self,
-        account: AccountCredential,
-        force_probe: bool,
-    ) -> Option<AccountCredential> {
-        if !force_probe && account_recently_verified(&account) {
-            return Some(account);
-        }
-
-        let lock = self.store.auth_lock(&account.name);
-        let _auth_guard = lock.lock().await;
-
-        let mut latest = self
-            .store
-            .get_account(&account.name)
-            .ok()
-            .flatten()
-            .unwrap_or(account);
-
-        if !force_probe && account_recently_verified(&latest) {
-            return Some(latest);
-        }
-
-        let token_candidate = if !latest.access_token.is_empty() {
-            latest.access_token.clone()
-        } else {
-            token_from_cookie_header(&latest.cookie)
-        };
-        let has_unexpired_token = !token_candidate.is_empty()
-            && format_expiry_error_if_expired(&token_candidate).is_none();
-
-        if has_unexpired_token
-            && self
-                .probe_auth(
-                    &latest.cookie,
-                    &latest.access_token,
-                    &latest.user_agent,
-                    &latest.request_headers(),
-                )
-                .await
-                .is_ok()
-        {
-            let _ = self.store.touch_account_checked(&latest.name);
-            latest.last_checked_at = now_iso_seconds();
-            return Some(latest);
-        }
-
-        if self.refresh_account_from_cookie(&mut latest, true).await {
-            return Some(latest);
-        }
-        if latest.login_phone.is_empty() {
-            return None;
-        }
-        let refreshed = self
-            .login_with_phone_password(
-                &latest.login_phone,
-                if latest.login_password.is_empty() {
-                    None
-                } else {
-                    Some(latest.login_password.as_str())
-                },
-                &latest.name,
-            )
+        match self
+            .credential_manager
+            .ensure_ready(&account.name, EnsureMode::Fast, false)
             .await
-            .ok()?;
-        let mut merged = refreshed;
-        merged.enabled = latest.enabled;
-        let saved = self.store.upsert_account(merged).ok()?;
-        Some(saved)
+        {
+            EnsureOutcome::Ready(acc) => Some(acc),
+            EnsureOutcome::TransientError(_) => {
+                // Keep existing unexpired token on transient network error.
+                if !account.effective_token().is_empty() && !account.is_token_expired() {
+                    Some(account)
+                } else {
+                    None
+                }
+            }
+            EnsureOutcome::ReauthRequired(_) => None,
+        }
     }
 
     pub async fn probe_auth(
@@ -269,24 +219,18 @@ impl StzyHttpClient {
         user_agent: &str,
         request_headers: &BTreeMap<String, String>,
     ) -> AppResult<Value> {
-        let probe_acc = AccountCredential {
-            name: "probe".to_string(),
-            cookie: cookie_header.to_string(),
-            access_token: access_token.to_string(),
-            user_agent: user_agent.to_string(),
-            request_headers_json: serde_json::to_string(request_headers).unwrap_or_default(),
-            ..Default::default()
-        };
-        let headers = self.headers_for_account(&probe_acc);
-        if !headers.contains_key("token") {
-            return Err(AppError::StzyApi {
-                code: "-1".to_string(),
-                message: "没有识别到 Token".to_string(),
-            });
-        }
-        let url = self.resolve_url("/zw-zzw/api/v1/zzw/user/detail");
-        self.send_with_explicit_headers(reqwest::Method::GET, &url, None, &headers, "")
-            .await
+        let (val, _) = self
+            .credential_manager
+            .probe_auth(
+                &self.settings,
+                cookie_header,
+                access_token,
+                user_agent,
+                request_headers,
+                true,
+            )
+            .await?;
+        Ok(val)
     }
 
     pub async fn refresh_account_from_cookie(
@@ -294,6 +238,18 @@ impl StzyHttpClient {
         account: &mut AccountCredential,
         persist: bool,
     ) -> bool {
+        if persist {
+            if let Some(refreshed) = self
+                .credential_manager
+                .try_refresh_from_cookie_direct(&self.settings, account, true)
+                .await
+            {
+                *account = refreshed;
+                return true;
+            }
+            return false;
+        }
+        // Non-persisted probe used during import
         if account.cookie.is_empty() {
             return false;
         }
@@ -315,7 +271,11 @@ impl StzyHttpClient {
         if !resp.status().is_success() {
             return false;
         }
-        let refreshed_cookie = merge_response_cookies(&account.cookie, &resp);
+        let pairs = extract_response_cookies(&resp);
+        if pairs.is_empty() {
+            return false;
+        }
+        let refreshed_cookie = crate::auth::merge_cookie_pairs(&account.cookie, &pairs);
         if !lease.is_empty() {
             let p_url = lease.url().to_string();
             lease.mark_success();
@@ -337,15 +297,12 @@ impl StzyHttpClient {
         {
             return false;
         }
-        account.cookie = refreshed_cookie;
+        account.cookie = cookie_with_access_token(&refreshed_cookie, &refreshed_token);
         account.access_token = refreshed_token;
         let updated_headers = self.headers_for_account(account);
         account.request_headers_json =
             serde_json::to_string(&updated_headers).unwrap_or_default();
         account.last_checked_at = now_iso_seconds();
-        if persist {
-            let _ = self.store.upsert_account(account.clone());
-        }
         true
     }
 
@@ -355,26 +312,17 @@ impl StzyHttpClient {
         password: Option<&str>,
         custom_name: &str,
     ) -> AppResult<AccountCredential> {
-        let (normalized_phone, login_password, payload) =
-            build_phone_login_payload(phone, password)?;
-        let empty_headers = BTreeMap::new();
-        let login_url = self.resolve_url("/zw-auth/oauth/passwordLogin");
-        let response = self
-            .send_with_explicit_headers(
-                reqwest::Method::POST,
-                &login_url,
-                Some(&payload),
-                &empty_headers,
+        self.credential_manager
+            .login_with_phone_password_direct(
+                &self.settings,
+                phone,
+                password,
+                custom_name,
                 "",
+                "",
+                true,
             )
-            .await?;
-        account_from_phone_login_response(
-            &self.settings,
-            &normalized_phone,
-            &login_password,
-            &response,
-            custom_name,
-        )
+            .await
     }
 
     pub async fn credential_from_import(
@@ -408,7 +356,7 @@ impl StzyHttpClient {
             ));
         }
         let expired_text = format_expiry_error_if_expired(&token);
-        if let Err(err) = self
+        let detail = match self
             .probe_auth(
                 &parsed.cookie,
                 &parsed.access_token,
@@ -417,16 +365,19 @@ impl StzyHttpClient {
             )
             .await
         {
-            if let Some(exp_str) = expired_text {
+            Ok(d) => d,
+            Err(err) => {
+                if let Some(exp_str) = expired_text {
+                    return Err(AppError::Validation(format!(
+                        "Token 已于 {exp_str} 过期，官网用户信息接口也验证失败；请重新登录网页后再复制"
+                    )));
+                }
                 return Err(AppError::Validation(format!(
-                    "Token 已于 {exp_str} 过期，官网用户信息接口也验证失败；请重新登录网页后再复制"
+                    "官网用户信息接口验证失败：{}",
+                    err.user_message()
                 )));
             }
-            return Err(AppError::Validation(format!(
-                "官网用户信息接口验证失败：{}",
-                err.user_message()
-            )));
-        }
+        };
 
         let label = if !custom_name.trim().is_empty() {
             custom_name.trim().to_string()
@@ -439,15 +390,26 @@ impl StzyHttpClient {
             }
         };
 
+        let now = now_iso_seconds();
+        let uid = extract_user_uid(&detail, &token);
+        let user_type = extract_user_type(&detail);
+        let exp = token_expires_at(&token).map(|f| f as i64);
+
         Ok(AccountCredential {
             name: label,
             cookie: parsed.cookie,
             access_token: parsed.access_token,
+            token_expires_at: exp,
+            auth_state: "valid".to_string(),
+            auth_generation: 1,
+            last_refreshed_at: now.clone(),
+            user_uid: uid,
+            user_type,
             user_agent: parsed.user_agent,
             request_headers_json: serde_json::to_string(&parsed.request_headers)?,
             import_method: parsed.import_method,
             enabled: true,
-            last_checked_at: now_iso_seconds(),
+            last_checked_at: now,
             ..Default::default()
         })
     }
@@ -510,6 +472,7 @@ impl StzyHttpClient {
         };
 
         let status = resp.status().as_u16();
+        // Do NOT penalize proxy on HTTP 401 (auth expiry is an account issue, not a proxy failure).
         if matches!(status, 403 | 407 | 429 | 500 | 502 | 503 | 504) {
             lease.mark_failure();
         }
@@ -530,54 +493,163 @@ impl StzyHttpClient {
                 .await;
         }
 
-        let mut picked_acc: Option<AccountCredential> = None;
         let schedulable = self.store.schedulable_accounts()?;
-        if !schedulable.is_empty() {
-            if let Some(acc) = self.store.next_round_robin_account(|_| true)? {
-                picked_acc = self.ensure_account_valid(acc).await;
+        if schedulable.is_empty() {
+            let empty = BTreeMap::new();
+            return self
+                .send_with_explicit_headers(method, url, json_body, &empty, resource_name)
+                .await;
+        }
+
+        let mut ordered: Vec<AccountCredential> = Vec::with_capacity(schedulable.len());
+        if let Some(first) = self.store.next_round_robin_account(|_| true)? {
+            ordered.push(first.clone());
+            for acc in schedulable {
+                if acc.name != first.name {
+                    ordered.push(acc);
+                }
             }
-            if picked_acc.is_none() {
-                for acc in schedulable {
-                    if let Some(valid) = self.ensure_account_valid(acc).await {
-                        picked_acc = Some(valid);
-                        break;
+        } else {
+            ordered = schedulable;
+        }
+
+        let mut last_auth_err: Option<AppError> = None;
+        for acc in ordered {
+            if self.cancel.is_cancelled() {
+                return Err(AppError::RequestStopped);
+            }
+            let ready = match self
+                .credential_manager
+                .ensure_ready(&acc.name, EnsureMode::Fast, false)
+                .await
+            {
+                EnsureOutcome::Ready(ready_acc) => ready_acc,
+                EnsureOutcome::ReauthRequired(reason) => {
+                    last_auth_err = Some(AppError::AuthExpired {
+                        code: "401".to_string(),
+                        message: reason,
+                    });
+                    continue;
+                }
+                EnsureOutcome::TransientError(reason) => {
+                    if !acc.effective_token().is_empty() && !acc.is_token_expired() {
+                        acc
+                    } else {
+                        last_auth_err = Some(AppError::Runtime(reason));
+                        continue;
                     }
                 }
+            };
+
+            match self
+                .send_for_account_url(&ready, method.clone(), url, json_body, resource_name)
+                .await
+            {
+                Ok((val, _)) => return Ok(val),
+                Err(err) if err.is_cancelled() => return Err(err),
+                Err(err) if err.requires_login() => {
+                    last_auth_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
 
-        let first_headers = picked_acc
-            .as_ref()
-            .map(|a| self.headers_for_account(a))
-            .unwrap_or_default();
+        Err(last_auth_err.unwrap_or_else(|| AppError::AuthExpired {
+            code: "401".to_string(),
+            message: "所有可用账号登录态均已失效，请重新登录或补充可用账号".to_string(),
+        }))
+    }
 
+    pub async fn send_for_account(
+        &self,
+        account: &AccountCredential,
+        method: reqwest::Method,
+        path: &str,
+        json_body: Option<&Value>,
+        resource_name: &str,
+    ) -> AppResult<(Value, AccountCredential)> {
+        let url = self.resolve_url(path);
+        self.send_for_account_url(account, method, &url, json_body, resource_name)
+            .await
+    }
+
+    async fn send_for_account_url(
+        &self,
+        account: &AccountCredential,
+        method: reqwest::Method,
+        url: &str,
+        json_body: Option<&Value>,
+        resource_name: &str,
+    ) -> AppResult<(Value, AccountCredential)> {
+        let headers = self.headers_for_account(account);
         match self
-            .send_with_explicit_headers(
+            .send_with_explicit_headers_with_cookies(
                 method.clone(),
                 url,
                 json_body,
-                &first_headers,
+                &headers,
                 resource_name,
             )
             .await
         {
-            Ok(val) => Ok(val),
+            Ok((val, set_cookies)) => {
+                if !set_cookies.is_empty() {
+                    let _ = self.store.merge_account_cookies(&account.name, &set_cookies);
+                }
+                let _ = self.store.mark_account_activity(&account.name);
+                let latest = self
+                    .store
+                    .get_account(&account.name)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| account.clone());
+                Ok((val, latest))
+            }
             Err(err) if err.requires_login() => {
-                if let Some(acc) = picked_acc {
-                    if let Some(revalidated) = self.ensure_account_valid_inner(acc, true).await {
-                        let retry_headers = self.headers_for_account(&revalidated);
-                        return self
-                            .send_with_explicit_headers(
+                let outcome = self
+                    .credential_manager
+                    .ensure_ready(
+                        &account.name,
+                        EnsureMode::OnAuthError {
+                            failed_generation: account.auth_generation,
+                            failed_token: account.effective_token(),
+                        },
+                        false,
+                    )
+                    .await;
+                match outcome {
+                    EnsureOutcome::Ready(refreshed) => {
+                        let retry_headers = self.headers_for_account(&refreshed);
+                        let (val, set_cookies) = self
+                            .send_with_explicit_headers_with_cookies(
                                 method,
                                 url,
                                 json_body,
                                 &retry_headers,
                                 resource_name,
                             )
-                            .await;
+                            .await?;
+                        if !set_cookies.is_empty() {
+                            let _ = self
+                                .store
+                                .merge_account_cookies(&refreshed.name, &set_cookies);
+                        }
+                        let _ = self.store.mark_account_activity(&refreshed.name);
+                        let latest = self
+                            .store
+                            .get_account(&refreshed.name)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(refreshed);
+                        Ok((val, latest))
                     }
+                    EnsureOutcome::ReauthRequired(reason) => Err(AppError::AuthExpired {
+                        code: "401".to_string(),
+                        message: reason,
+                    }),
+                    EnsureOutcome::TransientError(reason) => Err(AppError::Runtime(reason)),
                 }
-                Err(err)
             }
             Err(err) => Err(err),
         }
@@ -591,6 +663,26 @@ impl StzyHttpClient {
         resolved_headers: &BTreeMap<String, String>,
         resource_name: &str,
     ) -> AppResult<Value> {
+        let (val, _) = self
+            .send_with_explicit_headers_with_cookies(
+                method,
+                url,
+                json_body,
+                resolved_headers,
+                resource_name,
+            )
+            .await?;
+        Ok(val)
+    }
+
+    async fn send_with_explicit_headers_with_cookies(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        json_body: Option<&Value>,
+        resolved_headers: &BTreeMap<String, String>,
+        resource_name: &str,
+    ) -> AppResult<(Value, Vec<(String, String)>)> {
         let max_attempts = self.settings.max_retries.max(1);
         let mut last_err: Option<AppError> = None;
 
@@ -610,13 +702,58 @@ impl StzyHttpClient {
             {
                 Ok((resp, mut lease)) => {
                     let status = resp.status();
-                    if matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+                    let status_u16 = status.as_u16();
+                    if matches!(status_u16, 429 | 500 | 502 | 503 | 504)
                         && attempt + 1 < max_attempts
                     {
                         lease.mark_failure();
-                        last_err = Some(AppError::Runtime(format!("HTTP {}", status.as_u16())));
+                        last_err = Some(AppError::Runtime(format!("HTTP {status_u16}")));
                         self.backoff_sleep(attempt).await?;
                         continue;
+                    }
+                    if status_u16 == 401 {
+                        // Do NOT penalize proxy on 401; drop lease neutrally and return AuthExpired.
+                        drop(lease);
+                        let text = resp.text().await.unwrap_or_default();
+                        let message = serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("message")
+                                    .or_else(|| v.get("msg"))
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string)
+                            })
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "HTTP 401 登录态已失效".to_string());
+                        return Err(AppError::AuthExpired {
+                            code: "401".to_string(),
+                            message,
+                        });
+                    }
+                    if status_u16 == 403 {
+                        let text = resp.text().await.unwrap_or_default();
+                        if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                            let code = match v.get("code") {
+                                Some(Value::String(s)) => s.clone(),
+                                Some(Value::Number(n)) => n.to_string(),
+                                _ => String::new(),
+                            };
+                            let msg = v
+                                .get("message")
+                                .or_else(|| v.get("msg"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("HTTP 403")
+                                .to_string();
+                            if is_auth_expired_payload(&code, &msg) {
+                                drop(lease);
+                                return Err(AppError::AuthExpired {
+                                    code: if code.is_empty() { "403".into() } else { code },
+                                    message: msg,
+                                });
+                            }
+                        }
+                        lease.mark_failure();
+                        return Err(AppError::Runtime("HTTP 403 访问被拒绝".to_string()));
                     }
                     let resp = match resp.error_for_status() {
                         Ok(r) => r,
@@ -625,6 +762,7 @@ impl StzyHttpClient {
                             return Err(AppError::Http(e));
                         }
                     };
+                    let set_cookies = extract_response_cookies(&resp);
                     let data: Value = tokio::select! {
                         _ = self.cancel.cancelled() => return Err(AppError::RequestStopped),
                         r = resp.json() => match r {
@@ -648,12 +786,16 @@ impl StzyHttpClient {
                     if code != "200" && code != "0" {
                         let message = data
                             .get("message")
+                            .or_else(|| data.get("msg"))
                             .and_then(Value::as_str)
                             .unwrap_or("请求失败")
                             .to_string();
+                        if is_auth_expired_payload(&code, &message) {
+                            return Err(AppError::AuthExpired { code, message });
+                        }
                         return Err(AppError::StzyApi { code, message });
                     }
-                    return Ok(data);
+                    return Ok((data, set_cookies));
                 }
                 Err(err) if err.is_cancelled() => return Err(AppError::RequestStopped),
                 Err(err) => {
@@ -904,32 +1046,6 @@ impl StzyHttpClient {
     }
 }
 
-fn account_recently_verified(account: &AccountCredential) -> bool {
-    let token = if !account.access_token.is_empty() {
-        account.access_token.as_str()
-    } else {
-        ""
-    };
-    let effective_token = if !token.is_empty() {
-        token.to_string()
-    } else {
-        token_from_cookie_header(&account.cookie)
-    };
-    if effective_token.is_empty() || format_expiry_error_if_expired(&effective_token).is_some() {
-        return false;
-    }
-    if account.last_checked_at.trim().is_empty() {
-        return false;
-    }
-    if let Ok(dt) =
-        chrono::NaiveDateTime::parse_from_str(&account.last_checked_at, "%Y-%m-%dT%H:%M:%S")
-    {
-        let age = chrono::Local::now().naive_local() - dt;
-        return age.num_seconds() >= 0 && age.num_seconds() <= 300;
-    }
-    false
-}
-
 fn effective_download_suffix(target: &Path, url: &str) -> String {
     let target_name = target
         .file_name()
@@ -1070,34 +1186,4 @@ fn to_header_map(headers: &BTreeMap<String, String>) -> HeaderMap {
         }
     }
     map
-}
-
-fn merge_response_cookies(current_cookie: &str, response: &reqwest::Response) -> String {
-    let mut cookies = BTreeMap::new();
-    for pair in current_cookie.split(';') {
-        if let Some((name, val)) = pair.trim().split_once('=') {
-            if !name.trim().is_empty() {
-                cookies.insert(name.trim().to_string(), val.trim().to_string());
-            }
-        }
-    }
-    for cookie in response.cookies() {
-        let name = cookie.name().trim();
-        if name.is_empty() {
-            continue;
-        }
-        let val = cookie.value().trim();
-        let expired = cookie.max_age() == Some(Duration::ZERO);
-        if val.is_empty() || expired {
-            cookies.remove(name);
-        } else {
-            cookies.insert(name.to_string(), val.to_string());
-        }
-    }
-    cookies
-        .into_iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("; ")
 }

@@ -489,6 +489,14 @@ pub struct AccountCredential {
     pub name: String,
     pub cookie: String,
     pub access_token: String,
+    pub refresh_token: String,
+    pub token_expires_at: Option<i64>,
+    pub auth_state: String,
+    pub auth_generation: i64,
+    pub last_refreshed_at: String,
+    pub consecutive_auth_failures: i64,
+    pub relogin_cooldown_until: String,
+    pub user_uid: String,
     pub user_agent: String,
     pub request_headers_json: String,
     pub import_method: String,
@@ -511,6 +519,14 @@ impl Default for AccountCredential {
             name: String::new(),
             cookie: String::new(),
             access_token: String::new(),
+            refresh_token: String::new(),
+            token_expires_at: None,
+            auth_state: "unknown".to_string(),
+            auth_generation: 0,
+            last_refreshed_at: String::new(),
+            consecutive_auth_failures: 0,
+            relogin_cooldown_until: String::new(),
+            user_uid: String::new(),
             user_agent: String::new(),
             request_headers_json: String::new(),
             import_method: String::new(),
@@ -529,12 +545,117 @@ impl Default for AccountCredential {
     }
 }
 
+fn timestamp_is_in_future(ts: &str) -> bool {
+    if ts.trim().is_empty() {
+        return false;
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(ts.trim(), "%Y-%m-%dT%H:%M:%S") {
+        return dt > Local::now().naive_local();
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts.trim()) {
+        return dt.with_timezone(&Local) > Local::now();
+    }
+    false
+}
+
 impl AccountCredential {
+    pub fn can_auto_relogin(&self) -> bool {
+        !self.login_phone.trim().is_empty() || !self.refresh_token.trim().is_empty()
+    }
+
+    pub fn effective_token(&self) -> String {
+        if !self.access_token.trim().is_empty() {
+            self.access_token.trim().to_string()
+        } else {
+            crate::auth::token_from_cookie_header(&self.cookie)
+        }
+    }
+
+    pub fn effective_token_expires_at(&self) -> Option<i64> {
+        if let Some(exp) = self.token_expires_at.filter(|&v| v > 0) {
+            return Some(exp);
+        }
+        let token = self.effective_token();
+        if token.is_empty() {
+            return None;
+        }
+        crate::auth::token_expires_at(&token).map(|f| f as i64)
+    }
+
+    pub fn token_remaining_seconds(&self) -> Option<i64> {
+        self.effective_token_expires_at()
+            .map(|exp| exp - crate::proxy::now_unix_secs() as i64)
+    }
+
+    pub fn is_token_expired(&self) -> bool {
+        self.token_remaining_seconds()
+            .map(|rem| rem <= 60)
+            .unwrap_or(false)
+    }
+
+    pub fn in_relogin_cooldown(&self) -> bool {
+        timestamp_is_in_future(&self.relogin_cooldown_until)
+    }
+
+    pub fn computed_auth_state(&self, is_refreshing: bool) -> &'static str {
+        if !self.enabled {
+            return "disabled";
+        }
+        if is_refreshing || self.auth_state == "refreshing" {
+            return "refreshing";
+        }
+        if self.auth_state == "vault_error" {
+            return "vault_error";
+        }
+        if self.auth_state == "reauth_required" {
+            return "reauth_required";
+        }
+        if self.in_cooldown() {
+            return "cooldown";
+        }
+        let token = self.effective_token();
+        if token.is_empty() {
+            if self.can_auto_relogin() {
+                return "expiring";
+            }
+            return "reauth_required";
+        }
+        if self.is_token_expired() {
+            if self.can_auto_relogin() {
+                return "expiring";
+            }
+            return "reauth_required";
+        }
+        if let Some(rem) = self.token_remaining_seconds() {
+            let lead = if self.can_auto_relogin() {
+                crate::auth::recommended_refresh_lead_secs(&token, self.effective_token_expires_at())
+            } else {
+                1800
+            };
+            if rem <= lead {
+                return "expiring";
+            }
+        }
+        if self.auth_state == "valid" || !token.is_empty() {
+            return "valid";
+        }
+        if self.can_auto_relogin() {
+            "expiring"
+        } else {
+            "reauth_required"
+        }
+    }
+
     pub fn usable(&self) -> bool {
         self.enabled
+            && !matches!(
+                self.computed_auth_state(false),
+                "reauth_required" | "vault_error" | "disabled"
+            )
             && (!self.cookie.is_empty()
                 || !self.access_token.is_empty()
-                || !self.login_phone.is_empty())
+                || !self.login_phone.is_empty()
+                || !self.refresh_token.is_empty())
     }
 
     pub fn request_headers(&self) -> BTreeMap<String, String> {
@@ -554,16 +675,7 @@ impl AccountCredential {
     }
 
     pub fn in_cooldown(&self) -> bool {
-        if self.cooldown_until.is_empty() {
-            return false;
-        }
-        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&self.cooldown_until, "%Y-%m-%dT%H:%M:%S") {
-            return dt > Local::now().naive_local();
-        }
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&self.cooldown_until) {
-            return dt.with_timezone(&Local) > Local::now();
-        }
-        false
+        timestamp_is_in_future(&self.cooldown_until)
     }
 
     pub fn account_type_label(&self) -> String {
@@ -579,24 +691,51 @@ impl AccountCredential {
     }
 
     pub fn health_label(&self) -> String {
-        if !self.enabled {
-            return "停用".to_string();
+        self.health_label_with_runtime(false)
+    }
+
+    pub fn health_label_with_runtime(&self, is_refreshing: bool) -> String {
+        match self.computed_auth_state(is_refreshing) {
+            "disabled" => "停用".to_string(),
+            "refreshing" => "刷新中".to_string(),
+            "vault_error" => "密钥异常".to_string(),
+            "reauth_required" => "需重新登录".to_string(),
+            "cooldown" => "冷却中".to_string(),
+            "expiring" => {
+                if self.can_auto_relogin() {
+                    "待续期".to_string()
+                } else {
+                    "即将过期".to_string()
+                }
+            }
+            _ => {
+                if self.fail_count > 0 {
+                    format!("失败{}次", self.fail_count)
+                } else {
+                    "正常".to_string()
+                }
+            }
         }
-        if self.in_cooldown() {
-            return "冷却中".to_string();
-        }
-        if self.fail_count > 0 {
-            return format!("失败{}次", self.fail_count);
-        }
-        "正常".to_string()
     }
 
     pub fn to_public_json(&self) -> Value {
+        self.to_public_json_with_runtime(false, false)
+    }
+
+    pub fn to_public_json_with_runtime(
+        &self,
+        is_refreshing: bool,
+        duplicate_uid_warning: bool,
+    ) -> Value {
         let mask = |s: &str| if s.is_empty() { "" } else { "***" };
+        let computed_state = self.computed_auth_state(is_refreshing);
+        let token_exp = self.effective_token_expires_at();
+        let token_rem = self.token_remaining_seconds();
         serde_json::json!({
             "name": self.name,
             "cookie": mask(&self.cookie),
             "access_token": mask(&self.access_token),
+            "refresh_token": mask(&self.refresh_token),
             "user_agent": self.user_agent,
             "request_headers_json": mask(&self.request_headers_json),
             "import_method": self.import_method,
@@ -611,10 +750,20 @@ impl AccountCredential {
             "last_error": self.last_error,
             "cooldown_until": self.cooldown_until,
             "last_checked_at": self.last_checked_at,
+            "last_refreshed_at": self.last_refreshed_at,
+            "auth_state": computed_state,
+            "auth_generation": self.auth_generation,
+            "can_auto_relogin": self.can_auto_relogin(),
+            "token_expires_at": token_exp,
+            "token_remaining_seconds": token_rem,
+            "consecutive_auth_failures": self.consecutive_auth_failures,
+            "relogin_cooldown_until": self.relogin_cooldown_until,
+            "user_uid": self.user_uid,
+            "duplicate_uid_warning": duplicate_uid_warning,
             "usable": self.usable(),
             "in_cooldown": self.in_cooldown(),
             "account_type_label": self.account_type_label(),
-            "health_label": self.health_label(),
+            "health_label": self.health_label_with_runtime(is_refreshing),
         })
     }
 }

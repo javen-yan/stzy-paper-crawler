@@ -78,7 +78,7 @@ impl AccountScheduler {
         let mut last_error = "没有可用账号".to_string();
         let mut diagnostics = Vec::new();
 
-        for attempt in attempts {
+        for mut attempt in attempts {
             if self.client.cancel.is_cancelled() {
                 return DownloadUrlResult {
                     url: String::new(),
@@ -87,14 +87,45 @@ impl AccountScheduler {
                     paid_unavailable: 0,
                 };
             }
-            match self
-                .api
-                .download_resource_url(&record.resource_id, &attempt.headers, &record.resource_name)
-                .await
-            {
+            let download_res = if let Some(ref acc) = attempt.account {
+                let prev_gen = acc.auth_generation;
+                match self
+                    .api
+                    .download_resource_url_for_account(
+                        &record.resource_id,
+                        acc,
+                        &record.resource_name,
+                    )
+                    .await
+                {
+                    Ok((url, updated)) => {
+                        if updated.auth_generation > prev_gen {
+                            (self.on_log)(format!(
+                                "账号 {} 登录态已自动续期，继续下载：{}",
+                                attempt.name, record.resource_id
+                            ));
+                        }
+                        attempt.headers = self.client.headers_for_account(&updated);
+                        attempt.account = Some(updated);
+                        Ok(url)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                self.api
+                    .download_resource_url(
+                        &record.resource_id,
+                        &attempt.headers,
+                        &record.resource_name,
+                    )
+                    .await
+            };
+
+            let mut auth_failed = false;
+            match download_res {
                 Ok(url) if !url.is_empty() => {
                     if let Some(ref acc) = attempt.account {
-                        let _ = self.client.store.mark_account_success(&acc.name);
+                        let _ = self.client.store.mark_account_activity(&acc.name);
                     }
                     (self.on_log)(format!(
                         "账号 {} 下载成功：{}",
@@ -119,6 +150,7 @@ impl AccountScheduler {
                     };
                 }
                 Err(err) => {
+                    auth_failed = err.requires_login();
                     last_error = Self::user_facing_error(&err.user_message());
                 }
             }
@@ -132,30 +164,54 @@ impl AccountScheduler {
                 };
             }
 
-            let diag = if attempt
-                .diagnosis
-                .as_object()
-                .map(|m| !m.is_empty())
-                .unwrap_or(false)
-            {
-                attempt.diagnosis.clone()
-            } else {
-                self.download_diagnosis(&record.resource_id, &attempt.headers, &record.resource_name)
+            // Skip paid diagnosis if the account already failed authentication.
+            if !auth_failed {
+                let diag = if attempt
+                    .diagnosis
+                    .as_object()
+                    .map(|m| !m.is_empty())
+                    .unwrap_or(false)
+                {
+                    attempt.diagnosis.clone()
+                } else {
+                    self.download_diagnosis(
+                        &record.resource_id,
+                        attempt.account.as_ref(),
+                        &attempt.headers,
+                        &record.resource_name,
+                    )
                     .await
-            };
-            if diag.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-                let diag_text = Self::format_download_diagnosis(&diag);
-                if !diag_text.is_empty() && !last_error.contains(&diag_text) {
-                    last_error = format!("{last_error}；{diag_text}");
+                };
+                if diag.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+                    let diag_text = Self::format_download_diagnosis(&diag);
+                    if !diag_text.is_empty() && !last_error.contains(&diag_text) {
+                        last_error = format!("{last_error}；{diag_text}");
+                    }
+                    diagnostics.push(diag);
                 }
-                diagnostics.push(diag);
             }
-            let should_penalize_account = last_error.contains("登录态已失效")
+
+            let should_penalize_account = auth_failed
+                || last_error.contains("登录态已失效")
                 || last_error.contains("未登录")
                 || last_error.contains("过期");
             if should_penalize_account {
                 if let Some(ref acc) = attempt.account {
-                    let _ = self.client.store.mark_account_failure(&acc.name, &last_error);
+                    // If `ensure_ready` didn't already mark `reauth_required`, record the auth failure.
+                    let latest_state = self
+                        .client
+                        .store
+                        .get_account(&acc.name)
+                        .ok()
+                        .flatten()
+                        .map(|a| a.auth_state)
+                        .unwrap_or_default();
+                    if latest_state != "reauth_required" && latest_state != "cooldown" {
+                        let _ = self
+                            .client
+                            .store
+                            .mark_account_auth_failure(&acc.name, &last_error, false, false);
+                    }
                 }
             }
             (self.on_log)(format!(
@@ -187,16 +243,25 @@ impl AccountScheduler {
     async fn scheduled_attempts(&self, record: &ResourceRecord) -> Vec<DownloadAttempt> {
         let accounts = self.client.enabled_valid_accounts().await.unwrap_or_default();
         let mut indexed = Vec::with_capacity(accounts.len());
-        for (idx, acc) in accounts.into_iter().enumerate() {
+        for (idx, mut acc) in accounts.into_iter().enumerate() {
             if self.client.cancel.is_cancelled() {
                 break;
             }
-            let headers = self.client.headers_for_account(&acc);
+            let mut headers = self.client.headers_for_account(&acc);
             let mut diagnosis = json!({});
             if record.price > 0.0 {
-                diagnosis = self
-                    .download_diagnosis(&record.resource_id, &headers, &record.resource_name)
+                let (diag, updated_acc) = self
+                    .download_diagnosis_for_account(
+                        &record.resource_id,
+                        &acc,
+                        &record.resource_name,
+                    )
                     .await;
+                diagnosis = diag;
+                if let Some(u) = updated_acc {
+                    headers = self.client.headers_for_account(&u);
+                    acc = u;
+                }
                 if diagnosis.get("check_error").is_none()
                     && diagnosis.as_object().map(|m| !m.is_empty()).unwrap_or(false)
                 {
@@ -245,34 +310,41 @@ impl AccountScheduler {
         sorted
     }
 
+    async fn download_diagnosis_for_account(
+        &self,
+        resource_id: &str,
+        account: &AccountCredential,
+        resource_name: &str,
+    ) -> (Value, Option<AccountCredential>) {
+        match self
+            .api
+            .check_download_info_for_account(resource_id, account, resource_name)
+            .await
+        {
+            Ok((info, updated)) => (extract_diagnosis_fields(&info), Some(updated)),
+            Err(err) => (json!({ "check_error": err.user_message() }), None),
+        }
+    }
+
     async fn download_diagnosis(
         &self,
         resource_id: &str,
+        account: Option<&AccountCredential>,
         headers: &BTreeMap<String, String>,
         resource_name: &str,
     ) -> Value {
+        if let Some(acc) = account {
+            return self
+                .download_diagnosis_for_account(resource_id, acc, resource_name)
+                .await
+                .0;
+        }
         match self
             .api
             .check_download_info(resource_id, headers, resource_name)
             .await
         {
-            Ok(info) => {
-                let mut out = serde_json::Map::new();
-                for key in [
-                    "price",
-                    "economizePrice",
-                    "surplusNum",
-                    "dayLimit",
-                    "weekLimit",
-                    "rank",
-                    "userType",
-                ] {
-                    if let Some(v) = info.get(key) {
-                        out.insert(key.to_string(), v.clone());
-                    }
-                }
-                Value::Object(out)
-            }
+            Ok(info) => extract_diagnosis_fields(&info),
             Err(err) => json!({ "check_error": err.user_message() }),
         }
     }
@@ -356,6 +428,24 @@ pub fn account_schedule_key(
     (-vip_score, price_score, -surplus_num, fail_count, index)
 }
 
+fn extract_diagnosis_fields(info: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in [
+        "price",
+        "economizePrice",
+        "surplusNum",
+        "dayLimit",
+        "weekLimit",
+        "rank",
+        "userType",
+    ] {
+        if let Some(v) = info.get(key) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
 fn val_f64(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_i64().map(|i| i as f64))
@@ -403,5 +493,183 @@ mod tests {
             1,
         );
         assert!(k_vip < k_normal);
+    }
+
+    #[tokio::test]
+    async fn account_scheduler_refreshes_expired_token_in_place_and_retries_download() {
+        use crate::auth::manager::test_support::{make_jwt, spawn_mock_server, MockHttpResponse};
+        use crate::auth::manager::AccountCredentialManager;
+        use crate::crypto::stzy_encrypt_text;
+        use crate::models::AppSettings;
+        use crate::store::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        let now = crate::proxy::now_unix_secs() as i64;
+        let stale_tok = make_jwt(json!({ "exp": now + 3600, "iat": now, "id": "u1" }));
+        let fresh_tok = make_jwt(json!({ "exp": now + 7200, "iat": now, "id": "u1" }));
+        let encrypted_res = stzy_encrypt_text("https://cdn.example.com/paper.pdf");
+        let fresh_srv = fresh_tok.clone();
+
+        let (base_url, _) = spawn_mock_server(move |req| {
+            if req.path.ends_with("/zw-auth/oauth/passwordLogin") {
+                return MockHttpResponse::json(
+                    200,
+                    json!({ "code": 200, "data": { "access_token": fresh_srv } }),
+                );
+            }
+            if req.path.ends_with("/zw-zzw/api/v1/zzw/user/detail") {
+                return MockHttpResponse::json(
+                    200,
+                    json!({ "code": 200, "data": { "id": "u1", "userType": 3 } }),
+                );
+            }
+            if req.path.ends_with("/zw-resource/api/v1/tkResource/download") {
+                if req.headers.get("token").map(String::as_str) == Some(fresh_srv.as_str()) {
+                    return MockHttpResponse::json(
+                        200,
+                        json!({ "code": 200, "data": { "resUrl": encrypted_res } }),
+                    );
+                }
+                return MockHttpResponse::json(
+                    401,
+                    json!({ "code": 401, "message": "token已经过期" }),
+                );
+            }
+            MockHttpResponse::json(404, json!({ "code": 404, "message": "not found" }))
+        })
+        .await;
+
+        store
+            .upsert_account(AccountCredential {
+                name: "vip-auto".to_string(),
+                access_token: stale_tok.clone(),
+                cookie: format!("ACCESS_TOKEN={stale_tok}"),
+                login_phone: "13800138000".to_string(),
+                login_password: "secret".to_string(),
+                enabled: true,
+                auth_state: "valid".to_string(),
+                last_checked_at: crate::models::now_iso_seconds(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.data_dir = dir.path().to_path_buf();
+        settings.output_dir = dir.path().join("out");
+        settings.api_base_url = base_url.clone();
+        settings.site_base_url = base_url;
+        settings.proxy_mode = "off".to_string();
+
+        let mgr = Arc::new(AccountCredentialManager::new(settings.clone(), store.clone()));
+        let client = StzyHttpClient::with_credential_manager(
+            settings,
+            store.clone(),
+            mgr,
+            None,
+            None,
+            None,
+        );
+        let api = StzyCrawlerApi::new(client.clone());
+        let scheduler = AccountScheduler::new(client, api, None);
+
+        let rec = ResourceRecord {
+            resource_id: "res_1".to_string(),
+            resource_name: "测试试卷".to_string(),
+            subject: String::new(),
+            year: String::new(),
+            scene: String::new(),
+            rank: String::new(),
+            province: String::new(),
+            grade: String::new(),
+            term: String::new(),
+            price: 0.0,
+            page_count: 10,
+            image_count: 0,
+            status: ResourceStatus::Pending,
+            error: String::new(),
+            local_dir: String::new(),
+            raw: json!({}),
+        };
+        let result = scheduler.download_pdf_url(&rec).await;
+        assert_eq!(result.url, "https://cdn.example.com/paper.pdf");
+        assert!(result.error.is_empty());
+
+        let updated = store.get_account("vip-auto").unwrap().unwrap();
+        assert_eq!(updated.access_token, fresh_tok);
+        assert_eq!(updated.auth_state, "valid");
+        assert_eq!(updated.fail_count, 0);
+    }
+
+    #[tokio::test]
+    async fn client_failover_switches_to_healthy_account_when_manual_account_expires() {
+        use crate::auth::manager::test_support::{make_jwt, spawn_mock_server, MockHttpResponse};
+        use crate::auth::manager::AccountCredentialManager;
+        use crate::models::AppSettings;
+        use crate::store::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        let now = crate::proxy::now_unix_secs() as i64;
+        let dead_tok = make_jwt(json!({ "exp": now + 3600, "iat": now, "id": "u_dead" }));
+        let good_tok = make_jwt(json!({ "exp": now + 7200, "iat": now, "id": "u_good" }));
+
+        let good_srv = good_tok.clone();
+        let (base_url, _) = spawn_mock_server(move |req| {
+            if req.headers.get("token").map(String::as_str) == Some(good_srv.as_str()) {
+                return MockHttpResponse::json(200, json!({ "code": 200, "data": { "ok": true } }));
+            }
+            MockHttpResponse::json(401, json!({ "code": 401, "message": "token已经过期" }))
+        })
+        .await;
+
+        store
+            .upsert_account(AccountCredential {
+                name: "manual-dead".to_string(),
+                access_token: dead_tok.clone(),
+                cookie: format!("ACCESS_TOKEN={dead_tok}"),
+                enabled: true,
+                auth_state: "valid".to_string(),
+                last_checked_at: crate::models::now_iso_seconds(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .upsert_account(AccountCredential {
+                name: "vip-good".to_string(),
+                access_token: good_tok.clone(),
+                cookie: format!("ACCESS_TOKEN={good_tok}"),
+                enabled: true,
+                auth_state: "valid".to_string(),
+                last_checked_at: crate::models::now_iso_seconds(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.data_dir = dir.path().to_path_buf();
+        settings.output_dir = dir.path().join("out");
+        settings.api_base_url = base_url.clone();
+        settings.site_base_url = base_url;
+        settings.proxy_mode = "off".to_string();
+
+        let mgr = Arc::new(AccountCredentialManager::new(settings.clone(), store.clone()));
+        let client = StzyHttpClient::with_credential_manager(
+            settings,
+            store.clone(),
+            mgr,
+            None,
+            None,
+            None,
+        );
+
+        let resp = client
+            .post_json("/zw-search/api/v1/test", &json!({}), None, "")
+            .await
+            .unwrap();
+        assert_eq!(resp["data"]["ok"], true);
+
+        let dead = store.get_account("manual-dead").unwrap().unwrap();
+        assert_eq!(dead.auth_state, "reauth_required");
     }
 }

@@ -75,14 +75,22 @@ pub fn refresh_tray_state(app: &AppHandle) {
         return;
     };
     let (active_count, resumable_count) = app_state.task_manager.tray_task_summary();
+    let (_, reauth_count, _) = app_state.credential_manager.account_health_summary();
+    let auth_suffix = if reauth_count > 0 {
+        format!(" · {reauth_count}个账号需重登")
+    } else {
+        String::new()
+    };
 
     if let Some(menu_state) = app.try_state::<TrayMenuState>() {
         let status_label = if active_count > 0 && resumable_count > 0 {
-            format!("状态：下载中（{active_count} 进行中 · {resumable_count} 已暂停）")
+            format!("状态：下载中（{active_count} 进行中 · {resumable_count} 已暂停{auth_suffix}）")
         } else if active_count > 0 {
-            format!("状态：正在后台下载（{active_count} 个任务运行中）")
+            format!("状态：正在后台下载（{active_count} 个任务运行中{auth_suffix}）")
         } else if resumable_count > 0 {
-            format!("状态：后台待命（{resumable_count} 个暂停任务可继续）")
+            format!("状态：后台待命（{resumable_count} 个暂停任务可继续{auth_suffix}）")
+        } else if reauth_count > 0 {
+            format!("状态：后台待命（{reauth_count} 个账号需重新登录）")
         } else {
             "状态：后台待命（无运行中任务）".to_string()
         };
@@ -107,7 +115,9 @@ pub fn refresh_tray_state(app: &AppHandle) {
 
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let tooltip = if active_count > 0 {
-            format!("PaperDesk · 正在后台下载 ({active_count} 个任务)")
+            format!("PaperDesk · 正在后台下载 ({active_count} 个任务){auth_suffix}")
+        } else if reauth_count > 0 {
+            format!("PaperDesk · {reauth_count} 个账号需重新登录")
         } else {
             "PaperDesk · 试卷下载器".to_string()
         };

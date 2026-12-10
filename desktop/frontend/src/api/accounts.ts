@@ -1,8 +1,14 @@
 import { callCommand } from './client'
-import type { Account, AccountPayload, AccountImportPayload, PhoneLoginPayload } from '../types/accounts'
+import type {
+  Account,
+  AccountPayload,
+  AccountImportPayload,
+  AccountsListResponse,
+  PhoneLoginPayload,
+} from '../types/accounts'
 
 export function listAccounts() {
-  return callCommand<{ items: Account[] }>('list_accounts')
+  return callCommand<AccountsListResponse>('list_accounts')
 }
 
 export function saveAccount(payload: AccountPayload) {
@@ -27,6 +33,14 @@ export function setAccountEnabled(name: string, enabled: boolean) {
 
 export function verifyAccount(name: string) {
   return callCommand<Account>('verify_account', { name })
+}
+
+export function verifyAllAccounts() {
+  return callCommand<AccountsListResponse>('verify_all_accounts')
+}
+
+export function resumeAuthExpiredTasks() {
+  return callCommand<{ resumed: number }>('resume_auth_expired_tasks')
 }
 
 export function deleteAccount(name: string) {

@@ -7,6 +7,7 @@ import AppFooterLogPanel from '../components/layout/AppFooterLogPanel.vue'
 import OfficeCoreDialog from '../components/layout/OfficeCoreDialog.vue'
 import ProxyStatusPopover from '../components/layout/ProxyStatusPopover.vue'
 import UpdateDialog from '../components/layout/UpdateDialog.vue'
+import { useAccounts } from '../composables/useAccounts'
 import { useLayoutState } from '../composables/useLayoutState'
 import { useTasks } from '../composables/useTasks'
 import { useToast } from '../composables/useToast'
@@ -21,6 +22,7 @@ interface TrayActionPayload {
 const route = useRoute()
 const router = useRouter()
 const toast = useToast()
+const { bindAccountRealtimeEvents, refreshAccounts, cleanupAccountRealtime } = useAccounts()
 const { requestNewTaskDialog } = useLayoutState()
 const { refreshTasks } = useTasks()
 const { runSilentStartupCheck, checkForUpdates } = useUpdater()
@@ -40,6 +42,8 @@ const showFooterLog = computed(() => !route.path.startsWith('/tasks/'))
 
 onMounted(async () => {
   runSilentStartupCheck()
+  bindAccountRealtimeEvents()
+  refreshAccounts().catch(() => {})
   try {
     trayUnlisten = await listen<TrayActionPayload>('tray:action', async (event) => {
       const payload = event.payload || { action: '' }
@@ -67,6 +71,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  cleanupAccountRealtime()
   if (trayUnlisten) {
     trayUnlisten()
     trayUnlisten = null

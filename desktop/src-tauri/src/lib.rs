@@ -19,6 +19,7 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
 use crate::artifacts::ArtifactService;
+use crate::auth::manager::AccountCredentialManager;
 use crate::commands::AppState;
 use crate::converter::fonts::register_bundled_fonts_dir;
 use crate::converter::pdf::register_pdfium_resource_dir;
@@ -88,14 +89,29 @@ pub fn run() {
             let store = SqliteStore::open(&data_dir)
                 .map_err(|e| format!("初始化本地数据库失败：{e}"))?;
             let artifact_service = ArtifactService::new(store.clone(), base_settings.clone());
-            let task_manager =
-                TaskManager::new(base_settings.clone(), store.clone(), artifact_service.clone());
+            let credential_manager = Arc::new(AccountCredentialManager::new(
+                base_settings.clone(),
+                store.clone(),
+            ));
+            let task_manager = TaskManager::new_with_credential_manager(
+                base_settings.clone(),
+                store.clone(),
+                artifact_service.clone(),
+                credential_manager.clone(),
+            );
 
             let emit_handle = handle.clone();
             task_manager.set_event_emitter(Arc::new(move |event_name, payload| {
                 let _ = emit_handle.emit(event_name, payload);
                 tray::refresh_tray_state(&emit_handle);
             }));
+
+            let acc_emit_handle = handle.clone();
+            credential_manager.set_event_emitter(Arc::new(move |event_name, payload| {
+                let _ = acc_emit_handle.emit(event_name, payload);
+                tray::refresh_tray_state(&acc_emit_handle);
+            }));
+            credential_manager.start_keeper();
 
             task_manager.enqueue_startup_tasks();
 
@@ -104,6 +120,7 @@ pub fn run() {
                 store,
                 artifact_service,
                 task_manager,
+                credential_manager,
             });
 
             if let Err(err) = tray::setup_tray(&handle) {
@@ -133,6 +150,8 @@ pub fn run() {
             commands::get_auth_script,
             commands::set_account_enabled,
             commands::verify_account,
+            commands::verify_all_accounts,
+            commands::resume_auth_expired_tasks,
             commands::delete_account,
             commands::get_catalogs,
             commands::refresh_catalogs,
@@ -164,6 +183,7 @@ pub fn run() {
                 tauri::RunEvent::Exit => {
                     tray::mark_exiting();
                     if let Some(state) = app_handle.try_state::<AppState>() {
+                        state.credential_manager.stop_keeper();
                         let _ = state.task_manager.pause_all_active_tasks();
                     }
                 }

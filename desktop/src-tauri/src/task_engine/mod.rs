@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::artifacts::{build_filter_display_name, short_task_label, ArtifactService};
+use crate::auth::manager::AccountCredentialManager;
 use crate::error::{AppError, AppResult};
 use crate::models::{
     ensure_directory, expand_tilde, now_iso_seconds, AppSettings, CrawlFilters, CrawlStats,
@@ -35,6 +36,7 @@ pub struct TaskManager {
     pub base_settings: AppSettings,
     pub store: SqliteStore,
     pub artifact_service: ArtifactService,
+    pub credential_manager: Arc<AccountCredentialManager>,
     active_task_sem: DynamicLimiter,
     download_sem: DynamicLimiter,
     convert_sem: DynamicLimiter,
@@ -49,6 +51,22 @@ impl TaskManager {
         store: SqliteStore,
         artifact_service: ArtifactService,
     ) -> Self {
+        let credential_manager =
+            Arc::new(AccountCredentialManager::new(base_settings.clone(), store.clone()));
+        Self::new_with_credential_manager(
+            base_settings,
+            store,
+            artifact_service,
+            credential_manager,
+        )
+    }
+
+    pub fn new_with_credential_manager(
+        base_settings: AppSettings,
+        store: SqliteStore,
+        artifact_service: ArtifactService,
+        credential_manager: Arc<AccountCredentialManager>,
+    ) -> Self {
         let rt = store
             .effective_settings(&base_settings)
             .unwrap_or_else(|_| base_settings.clone());
@@ -56,6 +74,7 @@ impl TaskManager {
             base_settings,
             store,
             artifact_service,
+            credential_manager,
             active_task_sem: DynamicLimiter::new(rt.max_active_tasks.max(1)),
             download_sem: DynamicLimiter::new(rt.max_download_workers.max(1)),
             convert_sem: DynamicLimiter::new(rt.max_convert_workers.max(1)),
@@ -236,6 +255,7 @@ impl TaskManager {
                 task_settings,
                 parsed_filters.clone(),
                 self.store.clone(),
+                self.credential_manager.clone(),
                 CancellationToken::new(),
                 dl_sem.clone(),
                 cv_sem.clone(),
@@ -389,6 +409,24 @@ impl TaskManager {
             for t in tasks {
                 let status = t.get("status").and_then(Value::as_str).unwrap_or("");
                 if matches!(status, "paused" | "interrupted") {
+                    if let Some(tid) = t.get("id").and_then(Value::as_str) {
+                        if self.resume_task(tid).is_ok() {
+                            self.emit_task_snapshot(tid);
+                            resumed_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+        resumed_count
+    }
+
+    pub fn resume_auth_expired_tasks(&self) -> usize {
+        let mut resumed_count = 0usize;
+        if let Ok(tasks) = self.store.list_tasks(false, 200, 0) {
+            for t in tasks {
+                let status = t.get("status").and_then(Value::as_str).unwrap_or("");
+                if status == "auth_expired" {
                     if let Some(tid) = t.get("id").and_then(Value::as_str) {
                         if self.resume_task(tid).is_ok() {
                             self.emit_task_snapshot(tid);
@@ -932,6 +970,7 @@ impl TaskManager {
             ts,
             filters,
             self.store.clone(),
+            self.credential_manager.clone(),
             cancel,
             dl_sem,
             cv_sem,

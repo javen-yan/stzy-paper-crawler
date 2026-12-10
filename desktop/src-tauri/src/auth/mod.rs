@@ -1,3 +1,5 @@
+pub mod manager;
+
 use std::collections::BTreeMap;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -141,6 +143,122 @@ pub fn token_expires_at(token: &str) -> Option<f64> {
     })
 }
 
+pub fn token_issued_at(token: &str) -> Option<i64> {
+    let data = decode_jwt_payload(token);
+    data.get("iat").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().map(|f| f as i64))
+            .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+    })
+}
+
+pub fn token_total_ttl_secs(token: &str, expires_at: Option<i64>) -> Option<i64> {
+    let exp = expires_at.or_else(|| token_expires_at(token).map(|f| f as i64))?;
+    let iat = token_issued_at(token)?;
+    let ttl = exp.saturating_sub(iat);
+    if ttl > 60 {
+        Some(ttl)
+    } else {
+        None
+    }
+}
+
+/// Returns the pre-refresh lead window in seconds:
+/// `clamp(TTL * 15%, 5min, 20min)` when TTL is known, otherwise 15min.
+pub fn recommended_refresh_lead_secs(token: &str, expires_at: Option<i64>) -> i64 {
+    if let Some(ttl) = token_total_ttl_secs(token, expires_at) {
+        ((ttl as f64 * 0.15) as i64).clamp(300, 1200)
+    } else {
+        900
+    }
+}
+
+pub fn extract_user_uid(user_detail: &Value, token: &str) -> String {
+    let data = user_detail.get("data").unwrap_or(user_detail);
+    for key in ["id", "userId", "uid", "phone", "mobile"] {
+        if let Some(val) = data.get(key) {
+            let text = match val {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+            if !text.is_empty() && text != "0" {
+                return text;
+            }
+        }
+    }
+    let jwt = decode_jwt_payload(token);
+    for key in ["id", "userId", "uid", "mobile", "phone", "sub"] {
+        if let Some(val) = jwt.get(key) {
+            let text = match val {
+                Value::String(s) => s.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+            if !text.is_empty() && text != "0" {
+                return text;
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn extract_user_type(user_detail: &Value) -> Option<i64> {
+    let data = user_detail.get("data").unwrap_or(user_detail);
+    for key in ["userType", "vipType", "memberType"] {
+        if let Some(val) = data.get(key) {
+            if let Some(n) = val
+                .as_i64()
+                .or_else(|| val.as_f64().map(|f| f as i64))
+                .or_else(|| val.as_str().and_then(|s| s.parse::<i64>().ok()))
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+pub fn has_non_token_session_cookies(cookie: &str) -> bool {
+    cookie.split(';').any(|pair| {
+        if let Some((name, val)) = pair.trim().split_once('=') {
+            let key = name.trim();
+            !key.is_empty() && key != "ACCESS_TOKEN" && !val.trim().is_empty()
+        } else {
+            false
+        }
+    })
+}
+
+pub fn merge_cookie_pairs(current_cookie: &str, pairs: &[(String, String)]) -> String {
+    let mut cookies = BTreeMap::new();
+    for pair in current_cookie.split(';') {
+        if let Some((name, val)) = pair.trim().split_once('=') {
+            if !name.trim().is_empty() {
+                cookies.insert(name.trim().to_string(), val.trim().to_string());
+            }
+        }
+    }
+    for (name, val) in pairs {
+        let key = name.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let v = val.trim();
+        if v.is_empty() {
+            cookies.remove(key);
+        } else {
+            cookies.insert(key.to_string(), v.to_string());
+        }
+    }
+    cookies
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 pub fn account_label_from_auth(cookie_header: &str, access_token: &str) -> String {
     let token = if !access_token.is_empty() {
         access_token.to_string()
@@ -194,6 +312,37 @@ pub fn merge_auth_headers(
         .entry("x-plat-type".to_string())
         .or_insert_with(|| "pt_stw".to_string());
     merged
+}
+
+pub fn build_account_headers(account: &AccountCredential) -> BTreeMap<String, String> {
+    let mut headers = BTreeMap::new();
+    for (k, v) in account.request_headers() {
+        if k != "host" && k != "content-length" && !v.is_empty() {
+            headers.insert(k, v);
+        }
+    }
+    let token = account.effective_token();
+    if !token.is_empty() {
+        headers.insert("token".to_string(), token.clone());
+    }
+    let cookie = if !token.is_empty() {
+        cookie_with_access_token(&account.cookie, &token)
+    } else {
+        account.cookie.clone()
+    };
+    if !cookie.is_empty() {
+        headers.insert("cookie".to_string(), cookie);
+    }
+    if !account.user_agent.is_empty() {
+        headers.insert("user-agent".to_string(), account.user_agent.clone());
+    }
+    headers
+        .entry("accept".to_string())
+        .or_insert_with(|| "application/json, text/plain, */*".to_string());
+    headers
+        .entry("x-plat-type".to_string())
+        .or_insert_with(|| "pt_stw".to_string());
+    headers
 }
 
 pub fn parse_auth_import(raw_value: &str) -> AppResult<ParsedAuthImport> {
@@ -535,6 +684,29 @@ pub fn account_from_phone_login_response(
     response: &Value,
     custom_name: &str,
 ) -> AppResult<AccountCredential> {
+    account_from_phone_login_response_with_context(
+        settings,
+        normalized_phone,
+        login_password,
+        response,
+        custom_name,
+        "",
+        "",
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn account_from_phone_login_response_with_context(
+    settings: &AppSettings,
+    normalized_phone: &str,
+    login_password: &str,
+    response: &Value,
+    custom_name: &str,
+    existing_cookie: &str,
+    existing_ua: &str,
+    response_cookies: &[(String, String)],
+) -> AppResult<AccountCredential> {
     let data = response.get("data").unwrap_or(&Value::Null);
     let access_token = ["access_token", "accessToken", "token"]
         .iter()
@@ -543,6 +715,28 @@ pub fn account_from_phone_login_response(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::Runtime("登录成功但没有返回 Access Token".to_string()))?
         .to_string();
+
+    let refresh_token = ["refresh_token", "refreshToken"]
+        .iter()
+        .find_map(|k| data.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+
+    let expires_in = ["expires_in", "expiresIn"]
+        .iter()
+        .find_map(|k| data.get(*k))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_f64().map(|f| f as i64))
+                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+        })
+        .filter(|&n| n > 0);
+
+    let token_expires_at = token_expires_at(&access_token)
+        .map(|f| f as i64)
+        .or_else(|| expires_in.map(|secs| crate::proxy::now_unix_secs() as i64 + secs));
 
     let label = {
         let extracted = account_label_from_auth("", &access_token);
@@ -557,19 +751,40 @@ pub fn account_from_phone_login_response(
     } else {
         format!("手机号登录-{label}")
     };
-    let cookie = format!("ACCESS_TOKEN={access_token}");
-    let headers = merge_auth_headers(&BTreeMap::new(), &access_token, &cookie, &settings.user_agent);
+
+    let merged_cookie = merge_cookie_pairs(existing_cookie, response_cookies);
+    let cookie = cookie_with_access_token(&merged_cookie, &access_token);
+    let user_agent = if !existing_ua.trim().is_empty() {
+        existing_ua.trim().to_string()
+    } else {
+        settings.user_agent.clone()
+    };
+    let headers = merge_auth_headers(&BTreeMap::new(), &access_token, &cookie, &user_agent);
+    let now = now_iso_seconds();
+    let mut user_uid = extract_user_uid(&Value::Null, &access_token);
+    if user_uid.is_empty() {
+        user_uid = normalized_phone.to_string();
+    }
+
     Ok(AccountCredential {
         name,
         cookie,
         access_token,
-        user_agent: settings.user_agent.clone(),
+        refresh_token,
+        token_expires_at,
+        auth_state: "valid".to_string(),
+        auth_generation: 1,
+        last_refreshed_at: now.clone(),
+        consecutive_auth_failures: 0,
+        relogin_cooldown_until: String::new(),
+        user_uid,
+        user_agent,
         request_headers_json: serde_json::to_string(&headers)?,
         import_method: "phone".to_string(),
         login_phone: normalized_phone.to_string(),
         login_password: login_password.to_string(),
         enabled: true,
-        last_checked_at: now_iso_seconds(),
+        last_checked_at: now,
         ..Default::default()
     })
 }

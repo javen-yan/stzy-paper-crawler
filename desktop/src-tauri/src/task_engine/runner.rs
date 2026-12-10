@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+use crate::auth::manager::AccountCredentialManager;
 use crate::crawler::api::{build_record, StzyCrawlerApi};
 use crate::crawler::client::StzyHttpClient;
 use crate::crawler::tags::TagCatalog;
@@ -26,6 +27,7 @@ pub struct CrawlRunner {
     pub settings: AppSettings,
     pub filters: CrawlFilters,
     pub store: SqliteStore,
+    pub credential_manager: Arc<AccountCredentialManager>,
     pub cancel: CancellationToken,
     pub proxy_pool: Arc<ProxyPool>,
     pub client: StzyHttpClient,
@@ -46,6 +48,7 @@ impl CrawlRunner {
         settings: AppSettings,
         filters: CrawlFilters,
         store: SqliteStore,
+        credential_manager: Arc<AccountCredentialManager>,
         cancel: CancellationToken,
         download_semaphore: DynamicLimiter,
         convert_semaphore: DynamicLimiter,
@@ -57,9 +60,10 @@ impl CrawlRunner {
     ) -> Self {
         let log_for_proxy = on_log.clone();
         let proxy_pool = ProxyPool::new(settings.clone(), Some(log_for_proxy));
-        let client = StzyHttpClient::new(
+        let client = StzyHttpClient::with_credential_manager(
             settings.clone(),
             store.clone(),
+            credential_manager.clone(),
             Some(proxy_pool.clone()),
             Some(cancel.clone()),
             Some(on_proxy.clone()),
@@ -69,6 +73,7 @@ impl CrawlRunner {
             settings,
             filters,
             store,
+            credential_manager,
             cancel,
             proxy_pool,
             client,
@@ -431,7 +436,9 @@ impl CrawlRunner {
             let data = match self.list_resources_with_retry(combo, page_num).await {
                 Ok(d) => d,
                 Err(err) if err.is_cancelled() => return Ok(ComboOutcome::Stopped),
-                Err(err @ AppError::StzyApi { .. }) => return Err(err),
+                Err(err @ AppError::StzyApi { .. } | err @ AppError::AuthExpired { .. }) => {
+                    return Err(err)
+                }
                 Err(exc) => {
                     self.stats.lock().failed += 1;
                     self.emit_progress();
@@ -536,7 +543,7 @@ impl CrawlRunner {
             {
                 Ok(data) => return Ok(data),
                 Err(err) if err.is_cancelled() => return Err(AppError::Cancelled),
-                Err(err @ AppError::StzyApi { .. }) => {
+                Err(err @ AppError::StzyApi { .. } | err @ AppError::AuthExpired { .. }) => {
                     if err.requires_login() {
                         return Err(err);
                     }
@@ -713,9 +720,10 @@ impl CrawlRunner {
     }
 
     fn build_downloader(&self) -> DownloadService {
-        let client = StzyHttpClient::new(
+        let client = StzyHttpClient::with_credential_manager(
             self.settings.clone(),
             self.store.clone(),
+            self.credential_manager.clone(),
             Some(self.proxy_pool.clone()),
             Some(self.cancel.clone()),
             Some(self.on_proxy.clone()),
