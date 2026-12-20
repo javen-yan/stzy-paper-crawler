@@ -261,6 +261,16 @@ impl DownloadService {
             if self.client.cancel.is_cancelled() {
                 return Err(AppError::Cancelled);
             }
+            if url_res.auth_expired {
+                return Err(AppError::AuthExpired {
+                    code: "401".to_string(),
+                    message: if url_res.error.is_empty() {
+                        "登录态已失效，请重新登录或换一个可用账号".to_string()
+                    } else {
+                        url_res.error
+                    },
+                });
+            }
             if url_res.status == Some(ResourceStatus::PaidUnavailable) {
                 let mut err = if url_res.error.is_empty() {
                     "无账号支持，请补充 VIP 账号后恢复任务".to_string()
@@ -381,6 +391,16 @@ impl DownloadService {
             let res = self.account_scheduler.download_pdf_url(record).await;
             if self.client.cancel.is_cancelled() {
                 return Err(AppError::Cancelled);
+            }
+            if res.auth_expired {
+                return Err(AppError::AuthExpired {
+                    code: "401".to_string(),
+                    message: if res.error.is_empty() {
+                        "登录态已失效，请重新登录或换一个可用账号".to_string()
+                    } else {
+                        res.error
+                    },
+                });
             }
             if res.status == Some(ResourceStatus::PaidUnavailable) {
                 let reason = if res.error.is_empty() {

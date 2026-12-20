@@ -848,7 +848,21 @@ impl TaskManager {
                             "failed"
                         };
                         let msg = err.user_message();
-                        let _ = self.store.set_task_status(&task_id, status, Some(&msg));
+                        aggregate.running = false;
+                        aggregate.phase = "finished".to_string();
+                        aggregate.outcome = "failed".to_string();
+                        aggregate.error = msg.clone();
+                        let mut stats_payload = self.final_stats(&task_id, &aggregate);
+                        if let Value::Object(ref mut map) = stats_payload {
+                            map.insert("duration_seconds".to_string(), json!(total_duration));
+                            map.insert(
+                                "scan_completed".to_string(),
+                                json!(aggregate.scan_completed),
+                            );
+                        }
+                        let _ = self
+                            .store
+                            .finalize_task(&task_id, status, &msg, &stats_payload);
                         let _ = self.store.append_log(&task_id, "error", &msg);
                     }
                 }
@@ -1388,6 +1402,73 @@ mod tests {
         // 4. Verify AppError cancellation helper covers both variants
         assert!(AppError::Cancelled.is_cancelled());
         assert!(AppError::RequestStopped.is_cancelled());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn execute_task_finalizes_stats_and_clears_proxy_on_auth_expired() {
+        let (mgr, dir) = build_test_manager();
+        let task_id = "task_auth_expired_finalize";
+        let root = dir.join("output").join("tasks").join(task_id);
+        ensure_directory(&root).unwrap();
+        mgr.store
+            .create_task(
+                task_id,
+                "crawl",
+                &json!({
+                    "mode": "crawl",
+                    "settings": { "proxy_mode": "off" }
+                }),
+                &root,
+                None,
+            )
+            .unwrap();
+        mgr.store
+            .update_task_progress(task_id, None, Some("http://127.0.0.1:9999"))
+            .unwrap();
+
+        let rec: ResourceRecord = serde_json::from_value(json!({
+            "resource_id": "res_pending_1",
+            "resource_name": "测试试卷",
+            "price": 5.0,
+            "page_count": 18,
+            "status": "pending",
+            "raw": { "resourceSuffix": "docx" }
+        }))
+        .unwrap();
+        mgr.store.record_resource(task_id, &rec).unwrap();
+
+        let cancel = CancellationToken::new();
+        mgr.running_tokens.lock().insert(
+            task_id.to_string(),
+            RunningTaskEntry {
+                run_id: 1,
+                cancel: cancel.clone(),
+                pending_resume: false,
+            },
+        );
+        mgr.execute_task(task_id.to_string(), 1, cancel).await;
+
+        let task = mgr.store.get_task(task_id).unwrap().unwrap();
+        assert_eq!(
+            task.get("status").and_then(Value::as_str),
+            Some("auth_expired")
+        );
+        assert_eq!(task.get("active_proxy").and_then(Value::as_str), Some(""));
+        assert!(
+            !task
+                .get("ended_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .is_empty()
+        );
+        assert_eq!(
+            task.get("stats")
+                .and_then(|s| s.get("running"))
+                .and_then(Value::as_bool),
+            Some(false)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -13,6 +13,7 @@ pub struct DownloadUrlResult {
     pub status: Option<ResourceStatus>,
     pub error: String,
     pub paid_unavailable: usize,
+    pub auth_expired: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +51,7 @@ impl AccountScheduler {
                 status: None,
                 error: "任务已停止".to_string(),
                 paid_unavailable: 0,
+                auth_expired: false,
             };
         }
         let mut attempts = self.scheduled_attempts(record).await;
@@ -59,6 +61,7 @@ impl AccountScheduler {
                 status: None,
                 error: "任务已停止".to_string(),
                 paid_unavailable: 0,
+                auth_expired: false,
             };
         }
         if attempts.is_empty() {
@@ -67,6 +70,15 @@ impl AccountScheduler {
                 .default_auth_headers()
                 .await
                 .unwrap_or_default();
+            if default_headers.is_empty() {
+                return DownloadUrlResult {
+                    url: String::new(),
+                    status: None,
+                    error: Self::final_error("登录态已失效"),
+                    paid_unavailable: 0,
+                    auth_expired: true,
+                };
+            }
             attempts.push(DownloadAttempt {
                 name: "当前登录".to_string(),
                 headers: default_headers,
@@ -77,14 +89,17 @@ impl AccountScheduler {
 
         let mut last_error = "没有可用账号".to_string();
         let mut diagnostics = Vec::new();
+        let mut all_auth_failed = true;
+        let total_attempts = attempts.len();
 
-        for mut attempt in attempts {
+        for (idx, mut attempt) in attempts.into_iter().enumerate() {
             if self.client.cancel.is_cancelled() {
                 return DownloadUrlResult {
                     url: String::new(),
                     status: None,
                     error: "任务已停止".to_string(),
                     paid_unavailable: 0,
+                    auth_expired: false,
                 };
             }
             let download_res = if let Some(ref acc) = attempt.account {
@@ -136,6 +151,7 @@ impl AccountScheduler {
                         status: None,
                         error: String::new(),
                         paid_unavailable: 0,
+                        auth_expired: false,
                     };
                 }
                 Ok(_) => {
@@ -147,6 +163,7 @@ impl AccountScheduler {
                         status: None,
                         error: "任务已停止".to_string(),
                         paid_unavailable: 0,
+                        auth_expired: false,
                     };
                 }
                 Err(err) => {
@@ -161,6 +178,7 @@ impl AccountScheduler {
                     status: None,
                     error: "任务已停止".to_string(),
                     paid_unavailable: 0,
+                    auth_expired: false,
                 };
             }
 
@@ -195,6 +213,9 @@ impl AccountScheduler {
                 || last_error.contains("登录态已失效")
                 || last_error.contains("未登录")
                 || last_error.contains("过期");
+            if !should_penalize_account {
+                all_auth_failed = false;
+            }
             if should_penalize_account {
                 if let Some(ref acc) = attempt.account {
                     // If `ensure_ready` didn't already mark `reauth_required`, record the auth failure.
@@ -214,10 +235,24 @@ impl AccountScheduler {
                     }
                 }
             }
-            (self.on_log)(format!(
-                "账号 {} 下载失败，尝试下一个账号：{last_error}",
-                attempt.name
-            ));
+            if idx + 1 < total_attempts {
+                (self.on_log)(format!(
+                    "账号 {} 下载失败，尝试下一个账号：{last_error}",
+                    attempt.name
+                ));
+            } else {
+                (self.on_log)(format!("账号 {} 下载失败：{last_error}", attempt.name));
+            }
+        }
+
+        if all_auth_failed {
+            return DownloadUrlResult {
+                url: String::new(),
+                status: None,
+                error: Self::final_error(&last_error),
+                paid_unavailable: 0,
+                auth_expired: true,
+            };
         }
 
         let has_zero_price_account = diagnostics
@@ -229,6 +264,7 @@ impl AccountScheduler {
                 status: Some(ResourceStatus::PaidUnavailable),
                 error: Self::final_error(&last_error),
                 paid_unavailable: 1,
+                auth_expired: false,
             };
         }
 
@@ -237,6 +273,7 @@ impl AccountScheduler {
             status: None,
             error: Self::final_error(&last_error),
             paid_unavailable: 0,
+            auth_expired: false,
         }
     }
 
@@ -250,13 +287,20 @@ impl AccountScheduler {
             let mut headers = self.client.headers_for_account(&acc);
             let mut diagnosis = json!({});
             if record.price > 0.0 {
-                let (diag, updated_acc) = self
+                let (diag, updated_acc, diag_auth_failed) = self
                     .download_diagnosis_for_account(
                         &record.resource_id,
                         &acc,
                         &record.resource_name,
                     )
                     .await;
+                if diag_auth_failed {
+                    (self.on_log)(format!(
+                        "账号 {} 资格校验登录态已失效，跳过下载尝试",
+                        acc.name
+                    ));
+                    continue;
+                }
                 diagnosis = diag;
                 if let Some(u) = updated_acc {
                     headers = self.client.headers_for_account(&u);
@@ -315,14 +359,17 @@ impl AccountScheduler {
         resource_id: &str,
         account: &AccountCredential,
         resource_name: &str,
-    ) -> (Value, Option<AccountCredential>) {
+    ) -> (Value, Option<AccountCredential>, bool) {
         match self
             .api
             .check_download_info_for_account(resource_id, account, resource_name)
             .await
         {
-            Ok((info, updated)) => (extract_diagnosis_fields(&info), Some(updated)),
-            Err(err) => (json!({ "check_error": err.user_message() }), None),
+            Ok((info, updated)) => (extract_diagnosis_fields(&info), Some(updated), false),
+            Err(err) => {
+                let auth_failed = err.requires_login();
+                (json!({ "check_error": err.user_message() }), None, auth_failed)
+            }
         }
     }
 
@@ -671,5 +718,163 @@ mod tests {
 
         let dead = store.get_account("manual-dead").unwrap().unwrap();
         assert_eq!(dead.auth_state, "reauth_required");
+    }
+
+    #[tokio::test]
+    async fn account_scheduler_returns_auth_expired_immediately_when_no_valid_accounts_exist() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::auth::manager::test_support::{spawn_mock_server, MockHttpResponse};
+        use crate::auth::manager::AccountCredentialManager;
+        use crate::models::AppSettings;
+        use crate::store::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let (base_url, _) = spawn_mock_server(move |_| {
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            MockHttpResponse::json(401, json!({ "code": 401, "message": "请登录后再试！" }))
+        })
+        .await;
+
+        let mut settings = AppSettings::default();
+        settings.data_dir = dir.path().to_path_buf();
+        settings.output_dir = dir.path().join("out");
+        settings.api_base_url = base_url.clone();
+        settings.site_base_url = base_url;
+        settings.proxy_mode = "off".to_string();
+
+        let mgr = Arc::new(AccountCredentialManager::new(settings.clone(), store.clone()));
+        let client = StzyHttpClient::with_credential_manager(
+            settings,
+            store,
+            mgr,
+            None,
+            None,
+            None,
+        );
+        let api = StzyCrawlerApi::new(client.clone());
+        let scheduler = AccountScheduler::new(client, api, None);
+
+        let paid_rec = ResourceRecord {
+            resource_id: "res_paid_1".to_string(),
+            resource_name: "付费测试试卷".to_string(),
+            subject: String::new(),
+            year: String::new(),
+            scene: String::new(),
+            rank: String::new(),
+            province: String::new(),
+            grade: String::new(),
+            term: String::new(),
+            price: 5.0,
+            page_count: 18,
+            image_count: 0,
+            status: ResourceStatus::Pending,
+            error: String::new(),
+            local_dir: String::new(),
+            raw: json!({ "resourceSuffix": "docx" }),
+        };
+
+        let result = scheduler.download_pdf_url(&paid_rec).await;
+        assert!(result.auth_expired);
+        assert_eq!(result.status, None);
+        assert_eq!(result.paid_unavailable, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn paid_resource_diagnosis_auth_failure_skips_redundant_download_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::auth::manager::test_support::{make_jwt, spawn_mock_server, MockHttpResponse};
+        use crate::auth::manager::AccountCredentialManager;
+        use crate::models::AppSettings;
+        use crate::store::SqliteStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        let now = crate::proxy::now_unix_secs() as i64;
+        let dead_tok = make_jwt(json!({ "exp": now + 3600, "iat": now, "id": "u_dead" }));
+
+        let diag_hits = Arc::new(AtomicUsize::new(0));
+        let dl_hits = Arc::new(AtomicUsize::new(0));
+        let diag_srv = diag_hits.clone();
+        let dl_srv = dl_hits.clone();
+        let (base_url, _) = spawn_mock_server(move |req| {
+            if req.path.contains("/tkResource/checkDownloadNum/") {
+                diag_srv.fetch_add(1, Ordering::SeqCst);
+                return MockHttpResponse::json(
+                    401,
+                    json!({ "code": 401, "message": "token已经过期" }),
+                );
+            }
+            if req.path.ends_with("/tkResource/download") {
+                dl_srv.fetch_add(1, Ordering::SeqCst);
+                return MockHttpResponse::json(
+                    401,
+                    json!({ "code": 401, "message": "请登录后再试！" }),
+                );
+            }
+            MockHttpResponse::json(401, json!({ "code": 401, "message": "请登录后再试！" }))
+        })
+        .await;
+
+        store
+            .upsert_account(AccountCredential {
+                name: "manual-expired".to_string(),
+                access_token: dead_tok.clone(),
+                cookie: format!("ACCESS_TOKEN={dead_tok}"),
+                enabled: true,
+                auth_state: "valid".to_string(),
+                last_checked_at: crate::models::now_iso_seconds(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut settings = AppSettings::default();
+        settings.data_dir = dir.path().to_path_buf();
+        settings.output_dir = dir.path().join("out");
+        settings.api_base_url = base_url.clone();
+        settings.site_base_url = base_url;
+        settings.proxy_mode = "off".to_string();
+
+        let mgr = Arc::new(AccountCredentialManager::new(settings.clone(), store.clone()));
+        let client = StzyHttpClient::with_credential_manager(
+            settings,
+            store.clone(),
+            mgr,
+            None,
+            None,
+            None,
+        );
+        let api = StzyCrawlerApi::new(client.clone());
+        let scheduler = AccountScheduler::new(client, api, None);
+
+        let paid_rec = ResourceRecord {
+            resource_id: "res_paid_diag".to_string(),
+            resource_name: "付费测试试卷".to_string(),
+            subject: String::new(),
+            year: String::new(),
+            scene: String::new(),
+            rank: String::new(),
+            province: String::new(),
+            grade: String::new(),
+            term: String::new(),
+            price: 3.0,
+            page_count: 18,
+            image_count: 0,
+            status: ResourceStatus::Pending,
+            error: String::new(),
+            local_dir: String::new(),
+            raw: json!({ "resourceSuffix": "docx" }),
+        };
+
+        let result = scheduler.download_pdf_url(&paid_rec).await;
+        assert!(result.auth_expired);
+        assert_eq!(result.status, None);
+        assert_eq!(diag_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(dl_hits.load(Ordering::SeqCst), 0);
+        let acc = store.get_account("manual-expired").unwrap().unwrap();
+        assert_eq!(acc.auth_state, "reauth_required");
     }
 }

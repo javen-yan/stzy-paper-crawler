@@ -29,6 +29,8 @@ pub struct CrawlRunner {
     pub store: SqliteStore,
     pub credential_manager: Arc<AccountCredentialManager>,
     pub cancel: CancellationToken,
+    worker_cancel: CancellationToken,
+    auth_expired_error: Arc<Mutex<Option<String>>>,
     pub proxy_pool: Arc<ProxyPool>,
     pub client: StzyHttpClient,
     pub api: StzyCrawlerApi,
@@ -59,13 +61,14 @@ impl CrawlRunner {
         on_proxy: Arc<dyn Fn(String) + Send + Sync>,
     ) -> Self {
         let log_for_proxy = on_log.clone();
+        let worker_cancel = cancel.child_token();
         let proxy_pool = ProxyPool::new(settings.clone(), Some(log_for_proxy));
         let client = StzyHttpClient::with_credential_manager(
             settings.clone(),
             store.clone(),
             credential_manager.clone(),
             Some(proxy_pool.clone()),
-            Some(cancel.clone()),
+            Some(worker_cancel.clone()),
             Some(on_proxy.clone()),
         );
         let api = StzyCrawlerApi::new(client.clone());
@@ -75,6 +78,8 @@ impl CrawlRunner {
             store,
             credential_manager,
             cancel,
+            worker_cancel,
+            auth_expired_error: Arc::new(Mutex::new(None)),
             proxy_pool,
             client,
             api,
@@ -263,7 +268,7 @@ impl CrawlRunner {
             ));
         }
 
-        self.handle_resources(records).await;
+        let batch_res = self.handle_resources(records).await;
         if self.cancel.is_cancelled() {
             self.stats.lock().paused = true;
             (self.on_log)("任务已暂停".to_string());
@@ -272,7 +277,9 @@ impl CrawlRunner {
         let mut st = self.stats.lock();
         st.running = false;
         st.phase = "finished".to_string();
-        if st.paused {
+        if batch_res.is_err() {
+            st.outcome = "failed".to_string();
+        } else if st.paused {
             st.outcome = "paused".to_string();
         } else if st.failed > 0 || st.paid_skipped > 0 || st.preview_limited > 0 {
             st.outcome = "partial".to_string();
@@ -282,6 +289,7 @@ impl CrawlRunner {
         let snapshot = st.clone();
         drop(st);
         (self.on_progress)(snapshot.clone());
+        batch_res?;
         Ok(snapshot)
     }
 
@@ -311,6 +319,13 @@ impl CrawlRunner {
                 Err(err) if err.is_cancelled() => {
                     stats.paused = true;
                     break;
+                }
+                Err(err) if err.requires_login() => {
+                    stats.running = false;
+                    stats.phase = "finished".to_string();
+                    stats.outcome = "failed".to_string();
+                    (self.on_progress)(stats);
+                    return Err(err);
                 }
                 Err(exc) => {
                     stats.failed += 1;
@@ -500,7 +515,7 @@ impl CrawlRunner {
                 page_records.push(record);
             }
 
-            self.handle_resources(page_records).await;
+            self.handle_resources(page_records).await?;
             if self.cancel.is_cancelled() {
                 return Ok(ComboOutcome::Stopped);
             }
@@ -566,9 +581,28 @@ impl CrawlRunner {
         Err(last_err.unwrap_or_else(|| AppError::Message("列表请求失败".to_string())))
     }
 
-    async fn handle_resources(&self, records: Vec<ResourceRecord>) {
+    fn record_auth_expired(&self, message: String) {
+        let mut guard = self.auth_expired_error.lock();
+        if guard.is_none() {
+            *guard = Some(message);
+        }
+        drop(guard);
+        self.worker_cancel.cancel();
+    }
+
+    fn take_auth_expired_error(&self) -> Option<AppError> {
+        self.auth_expired_error
+            .lock()
+            .clone()
+            .map(|message| AppError::AuthExpired {
+                code: "401".to_string(),
+                message,
+            })
+    }
+
+    async fn handle_resources(&self, records: Vec<ResourceRecord>) -> AppResult<()> {
         if records.is_empty() {
-            return;
+            return Ok(());
         }
         let workers = self.download_workers().await;
         if workers == 1 || records.len() <= 1 {
@@ -577,12 +611,15 @@ impl CrawlRunner {
                 records.len()
             ));
             for record in records {
-                if self.cancel.is_cancelled() {
-                    return;
+                if self.worker_cancel.is_cancelled() {
+                    break;
                 }
                 self.handle_single_resource(record).await;
             }
-            return;
+            if let Some(err) = self.take_auth_expired_error() {
+                return Err(err);
+            }
+            return Ok(());
         }
 
         let concurrency = workers.min(records.len());
@@ -594,20 +631,20 @@ impl CrawlRunner {
         let mut join_set = JoinSet::new();
 
         for record in records {
-            if self.cancel.is_cancelled() {
+            if self.worker_cancel.is_cancelled() {
                 break;
             }
             let runner = self.clone();
             let sem = page_sem.clone();
             join_set.spawn(async move {
                 let permit = tokio::select! {
-                    _ = runner.cancel.cancelled() => return,
+                    _ = runner.worker_cancel.cancelled() => return,
                     p = sem.acquire() => match p {
                         Ok(p) => p,
                         Err(_) => return,
                     },
                 };
-                if runner.cancel.is_cancelled() {
+                if runner.worker_cancel.is_cancelled() {
                     drop(permit);
                     return;
                 }
@@ -621,7 +658,7 @@ impl CrawlRunner {
                 break;
             }
             tokio::select! {
-                _ = self.cancel.cancelled() => {
+                _ = self.worker_cancel.cancelled() => {
                     let _ = tokio::time::timeout(Duration::from_secs(3), async {
                         while join_set.join_next().await.is_some() {}
                     }).await;
@@ -636,10 +673,14 @@ impl CrawlRunner {
                 }
             }
         }
+        if let Some(err) = self.take_auth_expired_error() {
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn handle_single_resource(&self, mut record: ResourceRecord) {
-        if self.cancel.is_cancelled() {
+        if self.worker_cancel.is_cancelled() {
             return;
         }
         {
@@ -659,7 +700,7 @@ impl CrawlRunner {
 
         let downloader = self.build_downloader();
         let global_permit = tokio::select! {
-            _ = self.cancel.cancelled() => Err(AppError::Cancelled),
+            _ = self.worker_cancel.cancelled() => Err(AppError::Cancelled),
             p = self.download_semaphore.acquire() => p.map_err(|_| AppError::Cancelled),
         };
 
@@ -685,10 +726,18 @@ impl CrawlRunner {
                         }
                     }
                 }
-                Err(err) if err.is_cancelled() || self.cancel.is_cancelled() => {
+                Err(err) if err.requires_login() => {
                     record.status = ResourceStatus::Pending;
                     record.error.clear();
-                    self.stats.lock().paused = true;
+                    interrupted = true;
+                    self.record_auth_expired(err.user_message());
+                }
+                Err(err) if err.is_cancelled() || self.worker_cancel.is_cancelled() => {
+                    record.status = ResourceStatus::Pending;
+                    record.error.clear();
+                    if self.cancel.is_cancelled() {
+                        self.stats.lock().paused = true;
+                    }
                     interrupted = true;
                 }
                 Err(exc) => {
@@ -701,7 +750,9 @@ impl CrawlRunner {
             Err(_) => {
                 record.status = ResourceStatus::Pending;
                 record.error.clear();
-                self.stats.lock().paused = true;
+                if self.cancel.is_cancelled() {
+                    self.stats.lock().paused = true;
+                }
                 interrupted = true;
             }
         }
@@ -725,7 +776,7 @@ impl CrawlRunner {
             self.store.clone(),
             self.credential_manager.clone(),
             Some(self.proxy_pool.clone()),
-            Some(self.cancel.clone()),
+            Some(self.worker_cancel.clone()),
             Some(self.on_proxy.clone()),
         );
         let api = StzyCrawlerApi::new(client.clone());
@@ -862,4 +913,136 @@ fn humanize_resource_error(raw: &str) -> String {
         return "PDF 渲染组件签名校验未通过，请在软件内点击「检查更新」升级至最新版".to_string();
     }
     trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn run_records_aborts_immediately_on_auth_expired_without_marking_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        let mut settings = AppSettings::default();
+        settings.data_dir = dir.path().to_path_buf();
+        settings.output_dir = dir.path().join("out");
+        settings.proxy_mode = "off".to_string();
+
+        let mgr = Arc::new(AccountCredentialManager::new(settings.clone(), store.clone()));
+        let seen_records: Arc<Mutex<Vec<ResourceRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_ref = seen_records.clone();
+
+        let runner = CrawlRunner::new(
+            settings,
+            CrawlFilters::default(),
+            store,
+            mgr,
+            CancellationToken::new(),
+            DynamicLimiter::new(1),
+            DynamicLimiter::new(1),
+            HashSet::new(),
+            Arc::new(|_| {}),
+            Arc::new(move |rec| seen_ref.lock().push(rec)),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        let make_rec = |id: &str| ResourceRecord {
+            resource_id: id.to_string(),
+            resource_name: format!("测试试卷-{id}"),
+            subject: String::new(),
+            year: String::new(),
+            scene: String::new(),
+            rank: String::new(),
+            province: String::new(),
+            grade: String::new(),
+            term: String::new(),
+            price: 5.0,
+            page_count: 18,
+            image_count: 0,
+            status: ResourceStatus::Pending,
+            error: String::new(),
+            local_dir: String::new(),
+            raw: json!({ "resourceSuffix": "docx" }),
+        };
+
+        let err = runner
+            .run_records(vec![make_rec("r1"), make_rec("r2"), make_rec("r3")])
+            .await
+            .expect_err("expected AuthExpired");
+        assert!(err.requires_login(), "got unexpected error: {err}");
+
+        let updates = seen_records.lock();
+        // Only r1 should have been touched; r2 and r3 must not be attempted.
+        assert!(updates.iter().all(|r| r.resource_id == "r1"));
+        assert_eq!(
+            updates.last().map(|r| r.status.clone()),
+            Some(ResourceStatus::Pending)
+        );
+    }
+
+    #[tokio::test]
+    async fn estimate_aborts_immediately_on_auth_expired_instead_of_looping_combos() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use crate::auth::manager::test_support::{spawn_mock_server, MockHttpResponse};
+
+        let list_hits = Arc::new(AtomicUsize::new(0));
+        let list_srv = list_hits.clone();
+        let (base_url, _) = spawn_mock_server(move |req| {
+            if req.path.ends_with("/queryQuestionFixedTag") {
+                return MockHttpResponse::json(
+                    200,
+                    json!({
+                        "code": 200,
+                        "data": [
+                            {
+                                "relField": "yearCode",
+                                "children": [
+                                    { "tagCode": "2025", "tagName": "2025" },
+                                    { "tagCode": "2026", "tagName": "2026" }
+                                ]
+                            }
+                        ]
+                    }),
+                );
+            }
+            list_srv.fetch_add(1, Ordering::SeqCst);
+            MockHttpResponse::json(401, json!({ "code": 401, "message": "请登录后再试！" }))
+        })
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path()).unwrap();
+        let mut settings = AppSettings::default();
+        settings.data_dir = dir.path().to_path_buf();
+        settings.output_dir = dir.path().join("out");
+        settings.api_base_url = base_url.clone();
+        settings.site_base_url = base_url;
+        settings.proxy_mode = "off".to_string();
+        settings.list_delay_seconds = 0.0;
+
+        let mgr = Arc::new(AccountCredentialManager::new(settings.clone(), store.clone()));
+        let mut filters = CrawlFilters::default();
+        filters.years = vec!["2025".to_string(), "2026".to_string()];
+
+        let runner = CrawlRunner::new(
+            settings,
+            filters,
+            store,
+            mgr,
+            CancellationToken::new(),
+            DynamicLimiter::new(1),
+            DynamicLimiter::new(1),
+            HashSet::new(),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        );
+
+        let err = runner.estimate().await.expect_err("expected AuthExpired");
+        assert!(err.requires_login(), "unexpected err: {err}");
+        assert_eq!(list_hits.load(Ordering::SeqCst), 1);
+    }
 }
